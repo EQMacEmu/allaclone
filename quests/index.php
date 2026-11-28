@@ -124,6 +124,8 @@ if (!empty($qn['script_paths'])) {
 }
 print "</p>";
 
+quest_print_npc_encounter_section($db, $npc_id, $zone);
+
 if (map_txt_available($zone)) {
 	$mapInfo = fetch_npc_display_map_spawns($npc_id, $zone);
 	if (count($mapInfo['points']) > 0) {
@@ -133,7 +135,21 @@ if (map_txt_available($zone)) {
 		} else {
 			print "<h3>Spawn Map</h3>";
 		}
-		render_interactive_map($zone, $mapInfo['points']);
+		$all_paths = (isset($_GET['paths']) && $_GET['paths'] === 'all');
+		$pathing = fetch_npc_map_pathing($npc_id, $zone, $all_paths);
+		$quest_base = $root_url . 'quests/index.php?npc_id=' . (int)$npc_id . '&zone=' . rawurlencode($zone);
+		render_interactive_map(
+			$zone,
+			$mapInfo['points'],
+			$pathing['pathPoints'],
+			$pathing['roamBoxes'],
+			'spawns',
+			array(
+				'all_paths_url' => $quest_base . '&paths=all',
+				'npc_paths_url' => $quest_base,
+				'all_paths_active' => $all_paths,
+			)
+		);
 	}
 }
 

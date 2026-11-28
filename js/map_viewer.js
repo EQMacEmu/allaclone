@@ -238,6 +238,7 @@
     this.spawnPoints = (this.opts.spawnPoints || []).map(spawnToCanvas);
     this.pathPoints = this.opts.pathPoints || {};
     this.roamBoxes = this.opts.roamBoxes || [];
+    this.pathsVisible = this.opts.showPaths !== false;
     this.fit = this.opts.fit === 'zone' ? 'zone' : 'spawns';
     this.strokeWidth = 2;
     this.wheelActive = false;
@@ -445,6 +446,28 @@
     if (animToggle) {
       animToggle.addEventListener('change', function () {
         self._setSpawnAnim(!!animToggle.checked);
+      });
+    }
+
+    var pathsToggle = root.querySelector('[data-map-control="paths"]');
+    if (pathsToggle) {
+      self.pathsVisible = !!pathsToggle.checked;
+      pathsToggle.addEventListener('change', function () {
+        self.pathsVisible = !!pathsToggle.checked;
+        if (self.pathLayer) {
+          self.pathLayer.visible(self.pathsVisible);
+          self.stage.batchDraw();
+        }
+      });
+    }
+
+    var allPathsToggle = root.querySelector('[data-map-control="all-paths"]');
+    if (allPathsToggle) {
+      allPathsToggle.addEventListener('change', function () {
+        var href = allPathsToggle.getAttribute('data-map-href');
+        if (href) {
+          window.location.href = href;
+        }
       });
     }
 
@@ -745,6 +768,9 @@
       self._drawGrid();
       self._drawPaths();
       self._drawRoamBoxes();
+      if (self.pathLayer) {
+        self.pathLayer.visible(self.pathsVisible);
+      }
       self._drawSpawns();
       self._initFloorFocus();
       self._applyZFade();

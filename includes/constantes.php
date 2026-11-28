@@ -23,6 +23,8 @@ $tbpets = "pets";
 $tbspawn2 = "spawn2";
 $tbspawnentry = "spawnentry";
 $tbspawngroup = "spawngroup";
+$tbgrid = "grid";
+$tbgridentries = "grid_entries";
 $tbtradeskillrecipe = "tradeskill_recipe";
 $tbtradeskillrecipeentries = "tradeskill_recipe_entries";
 $tbzones = "zone";
@@ -44,6 +46,9 @@ $tbquestfactionreq = "quest_faction_req"; // Tool Specific Table
 $tbquestsaybranch = "quest_say_branch"; // Tool Specific Table
 $tbquestspawn = "quest_spawn"; // Tool Specific Table (literal quest-script spawn coords)
 $tbquestdeathspawn = "quest_death_spawn"; // Tool Specific Table (death→spawn edges)
+$tbquestencounter = "quest_encounter"; // Tool Specific Table (encounter identity)
+$tbquestencountermember = "quest_encounter_member"; // Tool Specific Table
+$tbquestscriptedge = "quest_script_edge"; // Tool Specific Table (encounter control-flow)
 $tbraces = "races"; // Tool Specific Table
 
 
