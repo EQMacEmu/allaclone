@@ -359,6 +359,19 @@ foreach ($p6['death_spawns'] as $e) {
 }
 assert_true($eggZeb !== null && $eggZeb['coords_dynamic'] === true, 'Egg→Zebuxoruk death edge');
 
+// Fungusgrove Callers farm overlay (GetID / table-driven contract ids)
+$callers = parse_lua_file($fixtures . '/encounter_callers_farm.lua', 'fungusgrove/encounters/Callers.lua');
+assert_true(isset($callers['manual_overlay']) && $callers['manual_overlay'] === 'fungusgrove_callers', 'Callers manual overlay');
+$cRoles = array();
+foreach ($callers['encounter_members'] as $m) {
+	$cRoles[(int)$m['npc_id']] = $m['role'];
+}
+assert_true(isset($cRoles[157006]) && $cRoles[157006] === 'town', 'Callers town role');
+assert_true(isset($cRoles[157099]) && $cRoles[157099] === 'governor', 'Callers governor role');
+assert_true(isset($cRoles[157011]) && $cRoles[157011] === 'rooted', 'Callers cave rooted');
+assert_true(!empty($callers['npc_content'][157006]['trades']), 'Callers town blargrot trade overlay');
+assert_true(!empty($callers['npc_content'][157011]['trades']), 'Callers cave contract-stop trade overlay');
+
 // Encounter ring control-flow (Husman-shaped)
 $ring = parse_lua_file($fixtures . '/encounter_ring_husman.lua', 'grimling/encounters/Husman.lua');
 assert_true($ring['encounter'] !== null && $ring['encounter']['encounter_key'] === 'Husman', 'Husman encounter key');

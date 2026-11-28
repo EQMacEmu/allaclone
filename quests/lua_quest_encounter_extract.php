@@ -445,13 +445,16 @@ function extract_encounter_graph($text, $rel, &$hints = null) {
 		$members[$npcId] = $role;
 	}
 
-	// Town cat NPC type (not spawn2 ids like TOWN_CAT_SPAWNID)
+	// Town / governor NPC types (not spawn2 ids like TOWN_CAT_SPAWNID)
 	if (isset($locals['TOWN_CAT_TYPE'])) {
 		$members[(int)$locals['TOWN_CAT_TYPE']] = 'town';
 	}
 	foreach ($locals as $name => $id) {
-		if (preg_match('/^TOWN_.*_TYPE$/i', $name)) {
+		if (preg_match('/^TOWN_.*_TYPE$/i', $name) || preg_match('/_TOWN$/i', $name)) {
 			$members[(int)$id] = 'town';
+		}
+		if (preg_match('/GOVERNOR/i', $name)) {
+			$members[(int)$id] = 'governor';
 		}
 	}
 	if (isset($locals['OFFICER_TYPE'])) {

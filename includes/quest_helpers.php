@@ -676,10 +676,12 @@ function quest_synthesize_encounter_walkthrough($db, $encounterId) {
 		}
 	}
 
+	$isFarm = (count($byRole['boss']) === 0 && count($byRole['wave_type']) > 0 && count($winTrades) > 0);
+
 	foreach ($startTrades as $t) {
 		$html = quest_walkthrough_handin_html($db, (int)$t['npc_id'], $t['give_ids'], $t['reward_ids'], $root_url);
 		if (count($t['reward_ids']) === 0) {
-			$html .= ' to start the raid';
+			$html .= $isFarm ? ' to start' : ' to start the raid';
 		}
 		$steps[] = $html;
 	}
@@ -690,8 +692,8 @@ function quest_synthesize_encounter_walkthrough($db, $encounterId) {
 		foreach ($byRole['escort'] as $nid) {
 			$names[] = quest_npc_link_html($nid, $root_url);
 		}
-		$steps[] = 'Escort ' . implode(', ', $names) . ' to the camp'
-			. (count($byRole['escort']) > 1 ? 's' : '') . ' (keep them alive)';
+		$dest = $isFarm ? 'the cave' : ('the camp' . (count($byRole['escort']) > 1 ? 's' : ''));
+		$steps[] = 'Escort ' . implode(', ', $names) . ' to ' . $dest . ' (keep them alive)';
 	}
 
 	// Hold / rooted phase (exclude NPCs that only appear as start hand-in targets with no win)
@@ -734,25 +736,37 @@ function quest_synthesize_encounter_walkthrough($db, $encounterId) {
 		$waveCnt = count($byRole['wave_type']);
 	}
 	if ($waveCnt > 0 || count($byRole['boss']) > 0) {
-		$wave = 'Defend against waves';
-		if ($waveCnt > 0) {
-			$wave .= ' (' . $waveCnt . ' candidate NPC type' . ($waveCnt === 1 ? '' : 's') . ')';
-		}
-		if (count($byRole['boss']) > 0) {
-			$bossLinks = array();
-			foreach ($byRole['boss'] as $nid) {
-				$bossLinks[] = quest_npc_link_html($nid, $root_url);
+		if ($isFarm) {
+			$wave = 'Waves continue on a timer';
+			if ($waveCnt > 0) {
+				$wave .= ' (' . $waveCnt . ' candidate NPC type' . ($waveCnt === 1 ? '' : 's') . ')';
 			}
-			$wave .= '; ' . implode(', ', $bossLinks) . ' may appear';
+			$wave .= ' until you stop them';
+		} else {
+			$wave = 'Defend against waves';
+			if ($waveCnt > 0) {
+				$wave .= ' (' . $waveCnt . ' candidate NPC type' . ($waveCnt === 1 ? '' : 's') . ')';
+			}
+			if (count($byRole['boss']) > 0) {
+				$bossLinks = array();
+				foreach ($byRole['boss'] as $nid) {
+					$bossLinks[] = quest_npc_link_html($nid, $root_url);
+				}
+				$wave .= '; ' . implode(', ', $bossLinks) . ' may appear';
+			}
 		}
 		$steps[] = $wave;
 	}
 
 	foreach ($winTrades as $t) {
-		$steps[] = quest_walkthrough_handin_html($db, (int)$t['npc_id'], $t['give_ids'], $t['reward_ids'], $root_url);
+		$html = quest_walkthrough_handin_html($db, (int)$t['npc_id'], $t['give_ids'], $t['reward_ids'], $root_url);
+		if ($isFarm) {
+			$html .= ' to stop';
+		}
+		$steps[] = $html;
 	}
 
-	// Fail condition: escort/rooted death → signal
+	// Fail / stop-on-death
 	$failNpc = array_merge($byRole['escort'], $byRole['rooted']);
 	$failNpc = array_values(array_unique(array_map('intval', $failNpc)));
 	if (count($failNpc) > 0) {
@@ -761,7 +775,12 @@ function quest_synthesize_encounter_walkthrough($db, $encounterId) {
 			WHERE encounter_id=$encounterId AND trigger_kind='death' AND edge_kind='signal'
 			AND from_npc_id IN ($flist)");
 		if ($fc > 0) {
-			$steps[] = 'If an escort or camp NPC dies, the raid fails';
+			$steps[] = $isFarm
+				? 'If the caller dies, calling stops (no stop reward)'
+				: 'If an escort or camp NPC dies, the raid fails';
+		} elseif ($isFarm) {
+			// Callers clears wave state on cave death without a script_edge signal
+			$steps[] = 'If the caller dies, calling stops (no stop reward)';
 		}
 	}
 

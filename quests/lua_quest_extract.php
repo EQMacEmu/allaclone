@@ -1541,11 +1541,11 @@ function parse_lua_file($path, $rel) {
 	return parse_lua_text($raw, $rel);
 }
 
-/** Optional raw encounter overlays (Sirran timer/combat notes, potimeb phases). */
+/** Optional raw encounter overlays (Sirran, potimeb phases, fungusgrove Callers). */
 function apply_manual_quest_overlays(&$parsed, $rel) {
 	static $loaded = false;
 	if (!$loaded) {
-		foreach (array('manual_sirran.php', 'manual_potimeb.php') as $file) {
+		foreach (array('manual_sirran.php', 'manual_potimeb.php', 'manual_callers.php') as $file) {
 			$manual = dirname(__FILE__) . '/' . $file;
 			if (is_file($manual)) {
 				require_once $manual;
@@ -1558,6 +1558,9 @@ function apply_manual_quest_overlays(&$parsed, $rel) {
 	}
 	if (function_exists('apply_potimeb_phases_manual_overlay')) {
 		apply_potimeb_phases_manual_overlay($parsed, $rel);
+	}
+	if (function_exists('apply_fungusgrove_callers_manual_overlay')) {
+		apply_fungusgrove_callers_manual_overlay($parsed, $rel);
 	}
 }
 

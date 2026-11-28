@@ -70,6 +70,7 @@ From each zone’s `*.lua` scripts:
 - **Encounter control-flow:** `encounters/*.lua` (and `eq.register_npc_event("Name", …)`) produce `quest_encounter` / `quest_encounter_member` / `quest_script_edge` via a bounded signal/timer/waypoint/trade/death walk (`lua_quest_encounter_extract.php`). Wave/SPAWNS/WAVES tables become **candidate** timer spawn edges (`confidence=table_field`), never `quest_death_spawn`. Death→`eq.signal` is a script edge, not “On death spawns.”
 - **Sirran exception:** `quests/manual_sirran.php` adds timer / combat notes for `airplane/encounters/Sirran.lua` (death→spawn comes from generic extraction)
 - **PotimeB exception:** `quests/manual_potimeb.php` adds phase / trial / shadow-loot notes for `potimeb/encounters/Phase*.lua` where opaque state remains; structural signal/spawn edges come from the encounter walker when present
+- **Callers exception:** `quests/manual_callers.php` records fungusgrove blargrot→contract start / contract-return stop (GetID loops + table-driven contract ids); waves continue until stop or caller death
 - Literal `eq.spawn2` / `eq.unique_spawn` (and `quest::` equivalents) with numeric x/y/z into `quest_spawn`
 - Literal `MovePC(zone, x, y, z[, h])` on the player (`e.other` / `e.self` / `CastToClient()`): annotated on say/`event_enter` branches and on turn-ins via `quest_trade.effect_notes` (non-literal destinations are hinted, not invented)
 
