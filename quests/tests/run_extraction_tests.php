@@ -25,7 +25,7 @@ function assert_true($cond, $msg) {
 	}
 }
 
-assert_true(ALLACLONE_LUA_QUEST_EXTRACT === '1.5.0', 'extractor version 1.5.0');
+assert_true(ALLACLONE_LUA_QUEST_EXTRACT === '1.6.0', 'extractor version 1.6.0');
 
 // Comment filtering must retain string contents and source locations.
 $commentRaw = file_get_contents($fixtures . '/comments.lua');
@@ -57,8 +57,9 @@ LUA;
 assert_true(lua_mask_comments($stringLiterals) === $stringLiterals, 'quoted/escaped and long-bracket strings remain byte-identical');
 $masked = lua_mask_comments($commentRaw);
 assert_true(strlen($masked) === strlen($commentRaw) && substr_count($masked, "\n") === substr_count($commentRaw, "\n"), 'comment masking preserves source byte length and newlines');
+$commentRawLf = str_replace(array("\r\n", "\r"), "\n", $commentRaw);
 foreach (array("\r\n", "\r") as $newline) {
-	$withNewlines = str_replace("\n", $newline, $commentRaw);
+	$withNewlines = str_replace("\n", $newline, $commentRawLf);
 	assert_true(parse_lua_text($withNewlines, 'comments.lua') === $commented && extract_literal_quest_spawns($withNewlines, 'comments.lua') === $commentSpawns, 'comment filtering handles ' . ($newline === "\r" ? 'CR' : 'CRLF') . ' line endings');
 }
 $onlyComments = "-- if item_lib.check_turn_in(e.self, e.trade, {item1=9001}) then\n-- eq.spawn2(99999, 0, 0, 1, 2, 3, 0);";
@@ -301,6 +302,128 @@ foreach ($sirran['npc_content'][71023]['say_branches'] as $b) {
 }
 assert_true($hail23, 'isle2 hail dialogue isolated');
 
+// ChooseRandom literal/local-const death→spawn candidates (NULL coords)
+$dChoose = parse_lua_file($fixtures . '/death_spawn_choose_random.lua', 'death_spawn_choose_random.lua');
+$chooseSpawned = array();
+$chooseKinds = array();
+foreach ($dChoose['death_spawns'] as $e) {
+	if (!empty($e['choose_random_candidate'])) {
+		$chooseSpawned[(int)$e['spawned_npc_id']] = true;
+		assert_true($e['coords_dynamic'] === true && $e['x'] === null, 'ChooseRandom candidate coords NULL');
+		assert_true((int)$e['source_npc_id'] === 223019, 'ChooseRandom source is WAVE1');
+	} elseif ((int)$e['spawned_npc_id'] === 223028) {
+		assert_true($e['coords_dynamic'] === false, 'literal PROTECTOR edge keeps coords');
+	}
+}
+foreach ($dChoose['unsupported_hints'] as $h) {
+	$chooseKinds[$h['kind']] = true;
+}
+assert_true(isset($chooseSpawned[223020]) && isset($chooseSpawned[223021]) && isset($chooseSpawned[223022]), 'ChooseRandom local-const candidates');
+assert_true(isset($chooseSpawned[223024]) && isset($chooseSpawned[223025]), 'ChooseRandom literal candidates');
+assert_true(!isset($chooseKinds['dynamic_death_spawn']), 'resolvable ChooseRandom is not dynamic_death_spawn');
+
+// Potimeb Phase1Earth overlay + assassin→boss death edge
+$p1e = parse_lua_file($fixtures . '/Phase1Earth.lua', 'encounters/Phase1Earth.lua');
+assert_true(isset($p1e['manual_overlay']) && $p1e['manual_overlay'] === 'potimeb_phases', 'potimeb Phase1Earth overlay');
+assert_true(!empty($p1e['has_named_say_trade']), 'potimeb overlay marks named content');
+assert_true(isset($p1e['npc_content'][223032]), 'Terlok note bag');
+$terlokPhase = false;
+$terlokShadow = false;
+foreach ($p1e['npc_content'][223032]['say_branches'] as $b) {
+	if ($b['keyword'] === 'phase' && stripos($b['response_text'], 'Earth') !== false) {
+		$terlokPhase = true;
+	}
+	if ($b['keyword'] === 'shadow' && stripos($b['response_text'], 'ClearItemList') !== false) {
+		$terlokShadow = true;
+	}
+}
+assert_true($terlokPhase, 'Terlok phase note');
+assert_true($terlokShadow, 'Terlok shadow loot note');
+$assassinBoss = null;
+foreach ($p1e['death_spawns'] as $e) {
+	if ((int)$e['source_npc_id'] === 223031 && (int)$e['spawned_npc_id'] === 223032) {
+		$assassinBoss = $e;
+	}
+}
+assert_true($assassinBoss !== null && $assassinBoss['coords_dynamic'] === false, 'assassin→Terlok death edge');
+
+// Potimeb Phase6 overlay + Egg→Zeb death edge
+$p6 = parse_lua_file($fixtures . '/Phase6.lua', 'encounters/Phase6.lua');
+assert_true(isset($p6['manual_overlay']) && $p6['manual_overlay'] === 'potimeb_phases', 'potimeb Phase6 overlay');
+assert_true(isset($p6['npc_content'][223008]) && isset($p6['npc_content'][223161]) && isset($p6['npc_content'][223159]), 'Quarm/egg/Zeb notes');
+$eggZeb = null;
+foreach ($p6['death_spawns'] as $e) {
+	if ((int)$e['source_npc_id'] === 223161 && (int)$e['spawned_npc_id'] === 223159) {
+		$eggZeb = $e;
+	}
+}
+assert_true($eggZeb !== null && $eggZeb['coords_dynamic'] === true, 'Egg→Zebuxoruk death edge');
+
+// Encounter ring control-flow (Husman-shaped)
+$ring = parse_lua_file($fixtures . '/encounter_ring_husman.lua', 'grimling/encounters/Husman.lua');
+assert_true($ring['encounter'] !== null && $ring['encounter']['encounter_key'] === 'Husman', 'Husman encounter key');
+$roles = array();
+foreach ($ring['encounter_members'] as $m) {
+	$roles[(int)$m['npc_id']] = $m['role'];
+}
+assert_true(isset($roles[167608]) && $roles[167608] === 'governor', 'governor role');
+assert_true(isset($roles[167034]) && $roles[167034] === 'escort', 'escort role');
+assert_true(isset($roles[167679]) && $roles[167679] === 'rooted', 'rooted role');
+assert_true(isset($roles[167030]) && $roles[167030] === 'wave_type', 'wave_type from SPAWNS/types');
+$hasDeathSignal = false;
+$hasWpSignal = false;
+$hasTradeSignal = false;
+$hasRootedSpawn = false;
+$hasWaveCandidate = false;
+$deathSpawnPolluted = false;
+foreach ($ring['script_edges'] as $e) {
+	if ($e['edge_kind'] === 'signal' && $e['trigger_kind'] === 'death' && (int)$e['to_npc_id'] === 167608) {
+		$hasDeathSignal = true;
+	}
+	if ($e['edge_kind'] === 'signal' && $e['trigger_kind'] === 'waypoint_arrive' && (int)$e['to_npc_id'] === 167608) {
+		$hasWpSignal = true;
+	}
+	if ($e['edge_kind'] === 'signal' && $e['trigger_kind'] === 'trade' && (int)$e['to_npc_id'] === 167608) {
+		$hasTradeSignal = true;
+	}
+	if (($e['edge_kind'] === 'spawn2' || $e['edge_kind'] === 'unique_spawn') && (int)$e['to_npc_id'] === 167679) {
+		$hasRootedSpawn = true;
+	}
+	if ($e['trigger_kind'] === 'timer' && $e['confidence'] === 'table_field' && (int)$e['to_npc_id'] === 167030) {
+		$hasWaveCandidate = true;
+	}
+}
+foreach ($ring['death_spawns'] as $ds) {
+	// death→signal must not appear as death_spawn
+	if ((int)$ds['spawned_npc_id'] === 167608) {
+		$deathSpawnPolluted = true;
+	}
+}
+assert_true($hasDeathSignal, 'death→signal edge');
+assert_true($hasWpSignal, 'waypoint→signal edge');
+assert_true($hasTradeSignal, 'trade→signal edge');
+assert_true($hasRootedSpawn, 'signal path spawns rooted cat');
+assert_true($hasWaveCandidate, 'timer wave table candidates');
+assert_true(!$deathSpawnPolluted && count($ring['death_spawns']) === 0, 'no death_spawn pollution from signal-only deaths');
+assert_true(isset($ring['npc_content'][167679]) && count($ring['npc_content'][167679]['trades']) === 1, 'rooted trade still extracted');
+
+// Signal stub (potime-like)
+$stub = parse_lua_file($fixtures . '/encounter_signal_stub.lua', 'potimeb/encounters/PhaseStub.lua');
+assert_true($stub['encounter']['encounter_key'] === 'PhaseStub', 'PhaseStub encounter key');
+$stubSignalSpawn = false;
+$stubDeathSignal = false;
+foreach ($stub['script_edges'] as $e) {
+	if ($e['edge_kind'] === 'unique_spawn' && (int)$e['to_npc_id'] === 223030 && $e['trigger_kind'] === 'signal') {
+		$stubSignalSpawn = true;
+	}
+	if ($e['edge_kind'] === 'signal' && $e['trigger_kind'] === 'death' && (int)$e['to_npc_id'] === 223001) {
+		$stubDeathSignal = true;
+	}
+}
+assert_true($stubSignalSpawn, 'signal→unique_spawn edge');
+assert_true($stubDeathSignal, 'add death→signal edge');
+assert_true(count($stub['death_spawns']) === 0, 'signal stub has no death_spawns');
+
 // Binding helpers
 $npcMaps = array(
 	'by_id' => array(
@@ -325,9 +448,12 @@ fwrite(STDOUT, "\nLimitations (by design):\n");
 fwrite(STDOUT, "- Multiline check_turn_in / count_handed_item tables are not extracted.\n");
 fwrite(STDOUT, "- Variable item ids and ChooseRandom/math.random item rewards are not invented.\n");
 fwrite(STDOUT, "- GetFactionValue gates map to NPC primary faction (heuristic).\n");
-fwrite(STDOUT, "- Helper death spawns beyond one call level / ChooseRandom NPC ids unsupported.\n");
+fwrite(STDOUT, "- Helper death spawns beyond one call level unsupported; resolvable ChooseRandom NPC ids become candidate death edges (NULL coords).\n");
+fwrite(STDOUT, "- Nested wave/MOBS table registrations unsupported (flat ipairs local-int-array still expands).\n");
 fwrite(STDOUT, "- Loop NPC ids only expand for for _, id in ipairs(local_int_array).\n");
 fwrite(STDOUT, "- GetX() dynamic spawn coords stay null (edges still recorded).\n");
+fwrite(STDOUT, "- Encounter signal/timer/waypoint edges → quest_script_edge; wave tables are candidates.\n");
+fwrite(STDOUT, "- Opaque phase/victory gates and math.random wave picks are not invented; potime prose overlays may remain.\n");
 fwrite(STDOUT, "- ipairs loop register_npc_event NPC ids without literal/const 3rd arg are unresolved.\n");
 fwrite(STDOUT, "- count_handed_item multi-id arrays are listed as Give items (OR vs AND approximate).\n");
 fwrite(STDOUT, "\n$pass passed, $fail failed\n");

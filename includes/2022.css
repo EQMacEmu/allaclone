@@ -3892,6 +3892,33 @@ table#resists-table th,
 .quest-trade p {
   margin: 0.25em 0;
 }
+.quest-encounter-section {
+  margin: 1.25em 0 1.75em;
+  padding-bottom: 0.75em;
+  border-bottom: 1px solid #ddd;
+}
+.quest-encounter-walkthrough {
+  margin: 0.6em 0 1em;
+}
+.quest-encounter-walkthrough h5 {
+  margin: 0 0 0.35em;
+  font-size: 14px;
+}
+.quest-walkthrough-steps {
+  margin: 0 0 0.5em 1.4em;
+  line-height: 1.45;
+}
+.quest-walkthrough-steps > li {
+  margin: 0.45em 0;
+}
+.quest-encounter-flow-details,
+.quest-wave-npcs {
+  margin: 0.5em 0;
+  font-size: 13px;
+}
+.quest-encounter-flow {
+  margin: 0.35em 0 0.35em 1.25em;
+}
 
 /* Interactive Brewall / Konva maps */
 .interactive-map-wrap {

@@ -344,6 +344,638 @@ function quest_npc_link_html($npcId, $rootUrl = null) {
  * NPC-page / quest-detail death→spawn lists:
  * "Appears when" (reverse) and "On death spawns" (forward).
  */
+/** True when quest_encounter / quest_script_edge tables exist. */
+function quest_encounter_tables_ready($db) {
+	global $tbquestencounter, $tbquestscriptedge;
+	static $ready = null;
+	if ($ready !== null) {
+		return $ready;
+	}
+	$ready = false;
+	if (empty($tbquestencounter) || empty($tbquestscriptedge)) {
+		return $ready;
+	}
+	foreach (array($tbquestencounter, $tbquestscriptedge) as $table) {
+		$res = @mysqli_query($db, "SHOW TABLES LIKE '" . addslashes($table) . "'");
+		$ok = ($res && mysqli_num_rows($res) > 0);
+		if ($res) {
+			mysqli_free_result($res);
+		}
+		if (!$ok) {
+			return $ready;
+		}
+	}
+	$ready = true;
+	return $ready;
+}
+
+/**
+ * Encounters that include this NPC (any role).
+ * Returns list of {id, zone_short, encounter_key, display_name, role}.
+ */
+function quest_npc_encounters($db, $npcId, $zoneShort = '') {
+	global $tbquestencounter, $tbquestencountermember;
+	$out = array();
+	if (!quest_encounter_tables_ready($db)) {
+		return $out;
+	}
+	$npcId = (int)$npcId;
+	$zoneClause = '';
+	if ($zoneShort !== '') {
+		$zoneClause = " AND e.zone_short='" . addslashes($zoneShort) . "'";
+	}
+	$q = "SELECT e.id, e.zone_short, e.encounter_key, e.display_name, m.role
+		FROM $tbquestencountermember m
+		JOIN $tbquestencounter e ON e.id = m.encounter_id
+		WHERE m.npc_id=$npcId
+		$zoneClause
+		ORDER BY e.display_name, e.encounter_key";
+	$res = mysqli_query($db, $q);
+	while ($res && ($row = mysqli_fetch_assoc($res))) {
+		$out[] = $row;
+	}
+	if ($res) {
+		mysqli_free_result($res);
+	}
+	return $out;
+}
+
+/**
+ * Item link HTML for a single item id (quest walkthroughs / breadcrumbs).
+ */
+function quest_item_link_html($db, $itemId, $rootUrl = null) {
+	global $tbitems, $root_url;
+	if ($rootUrl === null) {
+		$rootUrl = $root_url;
+	}
+	$itemId = (int)$itemId;
+	if ($itemId <= 0) {
+		return '';
+	}
+	$name = GetFieldByQuery('Name', "SELECT Name FROM $tbitems WHERE id=$itemId");
+	$label = $name ? $name : ("Item #$itemId");
+	return '<a href="' . htmlspecialchars($rootUrl) . 'item.php?id=' . $itemId . '">' . htmlspecialchars($label) . '</a>';
+}
+
+/**
+ * Load quest_trade rows + give/reward item ids for a set of npc ids in a zone.
+ * Returns list of {id, npc_id, give_ids[], reward_ids[], reward_exp, ...currency}.
+ */
+function quest_encounter_member_trades($db, $zoneShort, $npcIds) {
+	global $tbquesttrade, $tbquesttradeitem;
+	$out = array();
+	$npcIds = array_values(array_unique(array_filter(array_map('intval', $npcIds))));
+	if (count($npcIds) === 0) {
+		return $out;
+	}
+	$idList = implode(',', $npcIds);
+	$zone = addslashes($zoneShort);
+	$res = mysqli_query($db, "SELECT * FROM $tbquesttrade
+		WHERE zone_short='$zone' AND npc_id IN ($idList)
+		ORDER BY npc_id, line_no, id");
+	while ($res && ($row = mysqli_fetch_assoc($res))) {
+		$tid = (int)$row['id'];
+		$row['give_ids'] = array();
+		$row['reward_ids'] = array();
+		$ti = mysqli_query($db, "SELECT role, item_id FROM $tbquesttradeitem
+			WHERE trade_id=$tid ORDER BY role, ord, id");
+		while ($ti && ($ir = mysqli_fetch_assoc($ti))) {
+			$iid = (int)$ir['item_id'];
+			if ($iid <= 0) {
+				continue;
+			}
+			if ($ir['role'] === 'reward') {
+				$row['reward_ids'][] = $iid;
+			} else {
+				$row['give_ids'][] = $iid;
+			}
+		}
+		if ($ti) {
+			mysqli_free_result($ti);
+		}
+		if (count($row['give_ids']) === 0 && count($row['reward_ids']) === 0) {
+			continue;
+		}
+		$out[] = $row;
+	}
+	if ($res) {
+		mysqli_free_result($res);
+	}
+	return $out;
+}
+
+/**
+ * Format "Hand A to NPC" / "Hand A to NPC for B" HTML fragments.
+ */
+function quest_walkthrough_handin_html($db, $npcId, $giveIds, $rewardIds = array(), $rootUrl = null) {
+	global $root_url;
+	if ($rootUrl === null) {
+		$rootUrl = $root_url;
+	}
+	$gives = array();
+	foreach ($giveIds as $iid) {
+		$gives[] = quest_item_link_html($db, $iid, $rootUrl);
+	}
+	$npc = quest_npc_link_html((int)$npcId, $rootUrl);
+	$html = 'Hand ' . implode(' + ', $gives) . ' to ' . $npc;
+	$rewards = array();
+	foreach ($rewardIds as $iid) {
+		$rewards[] = quest_item_link_html($db, $iid, $rootUrl);
+	}
+	if (count($rewards) > 0) {
+		$html .= ' for ' . implode(' + ', $rewards);
+	}
+	return $html;
+}
+
+/**
+ * Order town/start trades so reward→next-give chains come first (Necin chest→map, Vadrel medal→plans).
+ */
+function quest_order_trade_chain($trades) {
+	if (count($trades) <= 1) {
+		return $trades;
+	}
+	$ordered = array();
+	$used = array();
+	// Seeds: trades whose give is not produced by another trade in the set
+	$produced = array();
+	foreach ($trades as $t) {
+		foreach ($t['reward_ids'] as $rid) {
+			$produced[$rid] = true;
+		}
+	}
+	$queue = array();
+	foreach ($trades as $t) {
+		$isSeed = true;
+		foreach ($t['give_ids'] as $gid) {
+			if (isset($produced[$gid])) {
+				$isSeed = false;
+				break;
+			}
+		}
+		if ($isSeed) {
+			$queue[] = $t;
+		}
+	}
+	if (count($queue) === 0) {
+		$queue = $trades;
+	}
+	while (count($queue) > 0) {
+		$t = array_shift($queue);
+		$tid = (int)$t['id'];
+		if (isset($used[$tid])) {
+			continue;
+		}
+		$used[$tid] = true;
+		$ordered[] = $t;
+		foreach ($t['reward_ids'] as $rid) {
+			foreach ($trades as $b) {
+				$bid = (int)$b['id'];
+				if (isset($used[$bid])) {
+					continue;
+				}
+				if (in_array($rid, $b['give_ids'], true)) {
+					$queue[] = $b;
+				}
+			}
+		}
+	}
+	foreach ($trades as $t) {
+		$tid = (int)$t['id'];
+		if (!isset($used[$tid])) {
+			$ordered[] = $t;
+		}
+	}
+	return $ordered;
+}
+
+/**
+ * Build epic-guide style walkthrough steps for a fort-raid-like encounter.
+ * Returns list of HTML step strings, or empty array when no player start is found
+ * (mechanic-only scripts like miners stay roster-only).
+ */
+function quest_synthesize_encounter_walkthrough($db, $encounterId) {
+	global $tbquestencounter, $tbquestencountermember, $tbquestscriptedge, $root_url;
+
+	$steps = array();
+	$encounterId = (int)$encounterId;
+	if ($encounterId <= 0 || !quest_encounter_tables_ready($db)) {
+		return $steps;
+	}
+
+	$enc = null;
+	$eres = mysqli_query($db, "SELECT * FROM $tbquestencounter WHERE id=$encounterId LIMIT 1");
+	if ($eres && ($enc = mysqli_fetch_assoc($eres))) {
+		// ok
+	}
+	if ($eres) {
+		mysqli_free_result($eres);
+	}
+	if (!$enc) {
+		return $steps;
+	}
+	$zone = $enc['zone_short'];
+
+	$byRole = array(
+		'town' => array(),
+		'escort' => array(),
+		'rooted' => array(),
+		'partner' => array(),
+		'boss' => array(),
+		'governor' => array(),
+		'member' => array(),
+		'wave_type' => array(),
+	);
+	$allMembers = array();
+	$mres = mysqli_query($db, "SELECT npc_id, role FROM $tbquestencountermember WHERE encounter_id=$encounterId");
+	while ($mres && ($m = mysqli_fetch_assoc($mres))) {
+		$nid = (int)$m['npc_id'];
+		$role = $m['role'];
+		$allMembers[$nid] = $role;
+		if (!isset($byRole[$role])) {
+			$byRole[$role] = array();
+		}
+		$byRole[$role][] = $nid;
+	}
+	if ($mres) {
+		mysqli_free_result($mres);
+	}
+
+	$tradeNpcIds = array();
+	foreach ($allMembers as $nid => $role) {
+		if ($role === 'wave_type' || $role === 'governor' || $role === 'boss') {
+			continue;
+		}
+		$tradeNpcIds[] = $nid;
+	}
+	$trades = quest_encounter_member_trades($db, $zone, $tradeNpcIds);
+	if (count($trades) === 0) {
+		return $steps; // no player turn-ins → no breadcrumbs (miners, traps, …)
+	}
+
+	$winTrades = array();
+	$startTrades = array();
+	$townSet = array_flip($byRole['town']);
+	$rootedSet = array_flip($byRole['rooted']);
+
+	foreach ($trades as $t) {
+		$npcId = (int)$t['npc_id'];
+		$hasReward = count($t['reward_ids']) > 0;
+		$isTown = isset($townSet[$npcId]);
+		$isRooted = isset($rootedSet[$npcId]);
+		if ($isRooted && $hasReward) {
+			$winTrades[] = $t;
+		} elseif ($isTown) {
+			$startTrades[] = $t;
+		} elseif ($isRooted && !$hasReward) {
+			// GrimlingWar Cullin0: town starter labeled rooted
+			$startTrades[] = $t;
+		} elseif (!$isRooted && !$isTown) {
+			// partner / member / escort trades — treat as start if no rewards, else win-ish
+			if ($hasReward) {
+				$winTrades[] = $t;
+			} else {
+				$startTrades[] = $t;
+			}
+		}
+	}
+
+	// If town had only chain rewards and rooted win exists, keep start as town chain only
+	if (count($startTrades) === 0 && count($winTrades) === 0) {
+		return $steps;
+	}
+
+	$startTrades = quest_order_trade_chain($startTrades);
+
+	// Optional unlock: who rewards the first start give-item (e.g. Staginar → Battle Orders)
+	if (count($startTrades) > 0 && count($startTrades[0]['give_ids']) > 0) {
+		$firstGive = (int)$startTrades[0]['give_ids'][0];
+		global $tbquesttrade, $tbquesttradeitem;
+		$uq = mysqli_query($db, "SELECT t.npc_id, t.id FROM $tbquesttrade t
+			JOIN $tbquesttradeitem ti ON ti.trade_id=t.id AND ti.role='reward' AND ti.item_id=$firstGive
+			WHERE t.zone_short='" . addslashes($zone) . "'
+			AND t.npc_id NOT IN (" . implode(',', array_map('intval', array_keys($allMembers))) . ")
+			ORDER BY t.id LIMIT 3");
+		$unlockBits = array();
+		while ($uq && ($ur = mysqli_fetch_assoc($uq))) {
+			$uid = (int)$ur['id'];
+			$unpc = (int)$ur['npc_id'];
+			$giveLinks = quest_trade_item_links($db, $uid, 'give');
+			$bit = 'Obtain ' . quest_item_link_html($db, $firstGive, $root_url)
+				. ' from ' . quest_npc_link_html($unpc, $root_url);
+			if (count($giveLinks) > 0) {
+				$bit .= ' (hand in ' . implode(' + ', $giveLinks) . ')';
+			}
+			$unlockBits[] = $bit;
+		}
+		if ($uq) {
+			mysqli_free_result($uq);
+		}
+		if (count($unlockBits) > 0) {
+			$steps[] = implode('; or ', $unlockBits);
+		}
+	}
+
+	foreach ($startTrades as $t) {
+		$html = quest_walkthrough_handin_html($db, (int)$t['npc_id'], $t['give_ids'], $t['reward_ids'], $root_url);
+		if (count($t['reward_ids']) === 0) {
+			$html .= ' to start the raid';
+		}
+		$steps[] = $html;
+	}
+
+	// Escort phase
+	if (count($byRole['escort']) > 0) {
+		$names = array();
+		foreach ($byRole['escort'] as $nid) {
+			$names[] = quest_npc_link_html($nid, $root_url);
+		}
+		$steps[] = 'Escort ' . implode(', ', $names) . ' to the camp'
+			. (count($byRole['escort']) > 1 ? 's' : '') . ' (keep them alive)';
+	}
+
+	// Hold / rooted phase (exclude NPCs that only appear as start hand-in targets with no win)
+	$holdIds = array();
+	$startNpcOnly = array();
+	foreach ($startTrades as $t) {
+		if (count($t['reward_ids']) === 0) {
+			$startNpcOnly[(int)$t['npc_id']] = true;
+		}
+	}
+	foreach ($byRole['rooted'] as $nid) {
+		if (isset($startNpcOnly[$nid]) && !quest_encounter_npc_has_win_trade($winTrades, $nid)) {
+			continue; // Cullin0 town stand-in
+		}
+		$holdIds[] = $nid;
+	}
+	foreach ($byRole['partner'] as $nid) {
+		$holdIds[] = $nid;
+	}
+	// Rooted partners sometimes stored as member (##Jherum / ##Gergil); skip ambush adds
+	foreach ($byRole['member'] as $nid) {
+		$n = GetFieldByQuery('name', "SELECT name FROM npc_types WHERE id=" . (int)$nid);
+		if ($n && preg_match('/^##/', $n)) {
+			$holdIds[] = $nid;
+		}
+	}
+	$holdIds = array_values(array_unique($holdIds));
+	if (count($holdIds) > 0) {
+		$names = array();
+		foreach ($holdIds as $nid) {
+			$names[] = quest_npc_link_html($nid, $root_url);
+		}
+		$steps[] = 'Hold the camp with ' . implode(', ', $names);
+	}
+
+	// Waves + boss
+	$waveCnt = (int)GetFieldByQuery('c', "SELECT COUNT(DISTINCT to_npc_id) AS c FROM $tbquestscriptedge
+		WHERE encounter_id=$encounterId AND trigger_kind='timer' AND confidence IN ('table_field','choose_random')");
+	if ($waveCnt === 0) {
+		$waveCnt = count($byRole['wave_type']);
+	}
+	if ($waveCnt > 0 || count($byRole['boss']) > 0) {
+		$wave = 'Defend against waves';
+		if ($waveCnt > 0) {
+			$wave .= ' (' . $waveCnt . ' candidate NPC type' . ($waveCnt === 1 ? '' : 's') . ')';
+		}
+		if (count($byRole['boss']) > 0) {
+			$bossLinks = array();
+			foreach ($byRole['boss'] as $nid) {
+				$bossLinks[] = quest_npc_link_html($nid, $root_url);
+			}
+			$wave .= '; ' . implode(', ', $bossLinks) . ' may appear';
+		}
+		$steps[] = $wave;
+	}
+
+	foreach ($winTrades as $t) {
+		$steps[] = quest_walkthrough_handin_html($db, (int)$t['npc_id'], $t['give_ids'], $t['reward_ids'], $root_url);
+	}
+
+	// Fail condition: escort/rooted death → signal
+	$failNpc = array_merge($byRole['escort'], $byRole['rooted']);
+	$failNpc = array_values(array_unique(array_map('intval', $failNpc)));
+	if (count($failNpc) > 0) {
+		$flist = implode(',', $failNpc);
+		$fc = (int)GetFieldByQuery('c', "SELECT COUNT(*) AS c FROM $tbquestscriptedge
+			WHERE encounter_id=$encounterId AND trigger_kind='death' AND edge_kind='signal'
+			AND from_npc_id IN ($flist)");
+		if ($fc > 0) {
+			$steps[] = 'If an escort or camp NPC dies, the raid fails';
+		}
+	}
+
+	return $steps;
+}
+
+function quest_encounter_npc_has_win_trade($winTrades, $npcId) {
+	$npcId = (int)$npcId;
+	foreach ($winTrades as $t) {
+		if ((int)$t['npc_id'] === $npcId) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/**
+ * Print numbered "How it runs" walkthrough when synthesizer finds steps.
+ */
+function quest_print_encounter_walkthrough($db, $encounterId) {
+	$steps = quest_synthesize_encounter_walkthrough($db, $encounterId);
+	if (count($steps) === 0) {
+		return false;
+	}
+	print "<div class='quest-encounter-walkthrough'>";
+	print "<h5>How it runs</h5>";
+	print "<ol class='quest-walkthrough-steps'>";
+	foreach ($steps as $html) {
+		print "<li>$html</li>";
+	}
+	print "</ol></div>";
+	return true;
+}
+
+/** Human-readable one-line summary for a script edge. */
+function quest_script_edge_summary($edge) {
+	$trig = $edge['trigger_kind'];
+	$detail = $edge['trigger_detail'];
+	$kind = $edge['edge_kind'];
+	$conf = isset($edge['confidence']) ? $edge['confidence'] : '';
+	$to = isset($edge['to_npc_id']) ? (int)$edge['to_npc_id'] : 0;
+	$parts = array();
+	if ($trig === 'death' && $kind === 'signal') {
+		$parts[] = 'On death signals';
+	} elseif ($trig === 'trade' && $kind === 'signal') {
+		$parts[] = 'On turn-in signals';
+	} elseif ($trig === 'waypoint_arrive' && $kind === 'signal') {
+		$parts[] = 'On waypoint signals';
+	} elseif ($trig === 'waypoint_depart' && $kind === 'signal') {
+		$parts[] = 'On waypoint depart signals';
+	} elseif ($kind === 'timer_set') {
+		$parts[] = 'Sets timer';
+	} elseif ($kind === 'spawn_condition') {
+		$parts[] = 'Toggles spawn condition';
+	} elseif ($kind === 'depop_all') {
+		$parts[] = 'Depops';
+	} elseif (($kind === 'spawn2' || $kind === 'unique_spawn') && $trig === 'timer') {
+		$may = ($conf === 'table_field' || $conf === 'choose_random') ? 'May spawn in waves' : 'Spawns on timer';
+		$parts[] = $may;
+	} elseif ($kind === 'spawn2' || $kind === 'unique_spawn') {
+		$parts[] = ($conf === 'table_field' || $conf === 'choose_random') ? 'May spawn' : 'Spawns';
+	} elseif ($kind === 'signal') {
+		$parts[] = 'Signals';
+	} else {
+		$parts[] = htmlspecialchars($kind);
+	}
+	$line = implode(' ', $parts);
+	if ($detail !== '' && $detail !== $trig) {
+		$line .= ' (' . htmlspecialchars($detail) . ')';
+	}
+	return $line;
+}
+
+/**
+ * Print encounter banner + flow + wave-pool reverse links for an NPC quest page.
+ */
+function quest_print_npc_encounter_section($db, $npcId, $zoneShort) {
+	global $tbquestencounter, $tbquestencountermember, $tbquestscriptedge, $root_url;
+
+	if (!quest_encounter_tables_ready($db)) {
+		return;
+	}
+	$npcId = (int)$npcId;
+	$encs = quest_npc_encounters($db, $npcId, $zoneShort);
+	if (count($encs) === 0) {
+		// Reverse: appears in wave pool
+		$waveQ = "SELECT DISTINCT e.id, e.display_name, e.encounter_key, e.zone_short, se.confidence
+			FROM $tbquestscriptedge se
+			JOIN $tbquestencounter e ON e.id = se.encounter_id
+			WHERE se.to_npc_id=$npcId
+			AND se.trigger_kind='timer'
+			AND se.confidence IN ('table_field','choose_random')";
+		if ($zoneShort !== '') {
+			$waveQ .= " AND se.zone_short='" . addslashes($zoneShort) . "'";
+		}
+		$waveQ .= " ORDER BY e.display_name LIMIT 20";
+		$wres = mysqli_query($db, $waveQ);
+		if ($wres && mysqli_num_rows($wres) > 0) {
+			print "<div class='quest-encounter-banner'><p><strong>May appear in wave pool for:</strong> ";
+			$bits = array();
+			while ($w = mysqli_fetch_assoc($wres)) {
+				$bits[] = '<a href="' . htmlspecialchars($root_url) . 'quests/zones.php?aZone=' . rawurlencode($w['zone_short']) . '#encounter-' . (int)$w['id'] . '">'
+					. htmlspecialchars($w['display_name']) . '</a>';
+			}
+			print implode(', ', $bits) . "</p></div>";
+			mysqli_free_result($wres);
+		} elseif ($wres) {
+			mysqli_free_result($wres);
+		}
+		return;
+	}
+
+	foreach ($encs as $enc) {
+		$eid = (int)$enc['id'];
+		$role = htmlspecialchars($enc['role']);
+		$name = htmlspecialchars($enc['display_name']);
+		$zoneLink = htmlspecialchars($root_url) . 'quests/zones.php?aZone=' . rawurlencode($enc['zone_short']) . '#encounter-' . $eid;
+		print "<div class='quest-encounter-banner'>";
+		print "<p><strong>Part of <a href=\"$zoneLink\">$name</a></strong>";
+		if ($role !== '' && $role !== 'member') {
+			print " <span class='quest-npc-meta'>($role)</span>";
+		}
+		print "</p>";
+
+		// Sibling chips (skip pure wave_type)
+		$sib = mysqli_query($db, "SELECT m.npc_id, m.role FROM $tbquestencountermember m
+			WHERE m.encounter_id=$eid AND m.role NOT IN ('wave_type')
+			ORDER BY FIELD(m.role,'town','escort','rooted','partner','boss','governor','member'), m.npc_id
+			LIMIT 24");
+		if ($sib && mysqli_num_rows($sib) > 0) {
+			print "<p class='quest-encounter-siblings'>";
+			$chips = array();
+			while ($s = mysqli_fetch_assoc($sib)) {
+				$sid = (int)$s['npc_id'];
+				$label = quest_npc_link_html($sid, $root_url);
+				if ($s['role'] === 'governor') {
+					$label .= ' <span class="quest-npc-meta">(governor)</span>';
+				}
+				$chips[] = $label;
+			}
+			print implode(' · ', $chips);
+			print "</p>";
+			mysqli_free_result($sib);
+		} elseif ($sib) {
+			mysqli_free_result($sib);
+		}
+
+		// Encounter flow bullets (deduped summaries)
+		$edges = mysqli_query($db, "SELECT * FROM $tbquestscriptedge
+			WHERE encounter_id=$eid
+			AND (
+				(from_npc_id=$npcId)
+				OR (to_npc_id=$npcId AND edge_kind IN ('spawn2','unique_spawn','signal'))
+				OR (trigger_kind='timer' AND edge_kind IN ('spawn2','unique_spawn') AND confidence IN ('table_field','choose_random') AND from_npc_id IN (
+					SELECT npc_id FROM $tbquestencountermember WHERE encounter_id=$eid AND role='governor'
+				) AND $npcId IN (SELECT npc_id FROM $tbquestencountermember WHERE encounter_id=$eid AND role IN ('governor','rooted','escort','town')))
+			)
+			ORDER BY line_no, id
+			LIMIT 80");
+		$bullets = array();
+		$seen = array();
+		if ($edges) {
+			while ($e = mysqli_fetch_assoc($edges)) {
+				$sum = quest_script_edge_summary($e);
+				$toId = (int)$e['to_npc_id'];
+				$extra = '';
+				if ($toId > 0 && ($e['edge_kind'] === 'signal' || $e['edge_kind'] === 'spawn2' || $e['edge_kind'] === 'unique_spawn' || $e['edge_kind'] === 'depop_all')) {
+					$extra = ' ' . quest_npc_link_html($toId, $root_url);
+					if ($e['confidence'] === 'table_field' || $e['confidence'] === 'choose_random') {
+						$extra .= ' <span class="quest-npc-meta">(candidate)</span>';
+					}
+				}
+				$key = $sum . '|' . $toId . '|' . $e['trigger_detail'];
+				if (isset($seen[$key])) {
+					continue;
+				}
+				// Collapse many identical wave candidates into one bullet
+				if ($e['trigger_kind'] === 'timer' && ($e['confidence'] === 'table_field' || $e['confidence'] === 'choose_random')) {
+					$waveKey = 'wave|' . $e['encounter_id'];
+					if (isset($seen[$waveKey])) {
+						continue;
+					}
+					$seen[$waveKey] = true;
+					$cntRes = mysqli_query($db, "SELECT COUNT(DISTINCT to_npc_id) AS c FROM $tbquestscriptedge
+						WHERE encounter_id=$eid AND trigger_kind='timer' AND confidence IN ('table_field','choose_random')");
+					$cnt = 0;
+					if ($cntRes && ($cr = mysqli_fetch_assoc($cntRes))) {
+						$cnt = (int)$cr['c'];
+					}
+					if ($cntRes) {
+						mysqli_free_result($cntRes);
+					}
+					$bullets[] = 'Timer waves may spawn <strong>' . $cnt . '</strong> candidate NPC types (see zone encounter list)';
+					continue;
+				}
+				$seen[$key] = true;
+				$bullets[] = $sum . $extra;
+			}
+			mysqli_free_result($edges);
+		}
+		quest_print_encounter_walkthrough($db, $eid);
+
+		if (count($bullets) > 0) {
+			print "<details class='quest-encounter-flow-details'><summary>Script flow details</summary>";
+			print "<ul class='quest-encounter-flow'>";
+			foreach ($bullets as $b) {
+				print "<li>$b</li>";
+			}
+			print "</ul></details>";
+		}
+		print "</div>";
+	}
+}
+
 function quest_print_npc_death_spawns($db, $npcId, $zoneShort = '') {
 	global $AllowQuestsNPC, $tbquestdeathspawn, $root_url, $hide_npc_id;
 

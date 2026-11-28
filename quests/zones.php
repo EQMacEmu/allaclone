@@ -102,12 +102,57 @@ $query = "SELECT qn.npc_id, qn.npc_name, qn.zone_short, $tbzones.long_name,
 	LIMIT " . ($maxRows + 1);
 $result = mysqli_query($db, $query) or message_die('quests/zones.php', 'MYSQL_QUERY', $query, mysqli_error($db));
 
-$rows = mysqli_num_rows($result);
-$truncated = $rows > $maxRows;
-if ($truncated) {
-	$rows = $maxRows;
+$allRows = array();
+while ($row = mysqli_fetch_assoc($result)) {
+	$allRows[] = $row;
 }
-if ($rows == 0) {
+mysqli_free_result($result);
+$truncated = count($allRows) > $maxRows;
+if ($truncated) {
+	$allRows = array_slice($allRows, 0, $maxRows);
+}
+$rows = count($allRows);
+
+$encounterMemberNpcIds = array(); // npc_id => true when in a non-wave role for this zone view
+$encounters = array();
+if ($aZone != '' && $searchName == '' && !$hasItemSearch && quest_encounter_tables_ready($db)) {
+	global $tbquestencounter, $tbquestencountermember, $tbquestscriptedge;
+	$eres = mysqli_query($db, "SELECT e.id, e.encounter_key, e.display_name, e.script_file
+		FROM $tbquestencounter e
+		WHERE e.zone_short='" . addslashes($aZone) . "'
+		ORDER BY e.display_name, e.encounter_key");
+	while ($eres && ($er = mysqli_fetch_assoc($eres))) {
+		$eid = (int)$er['id'];
+		$er['members'] = array();
+		$mres = mysqli_query($db, "SELECT m.npc_id, m.role, qn.npc_name,
+			(SELECT COUNT(*) FROM $tbquesttrade t WHERE t.npc_id=m.npc_id AND t.zone_short='" . addslashes($aZone) . "') AS trade_count,
+			(SELECT COUNT(*) FROM $tbquestsaybranch s WHERE s.npc_id=m.npc_id AND s.zone_short='" . addslashes($aZone) . "') AS say_count
+			FROM $tbquestencountermember m
+			LEFT JOIN $tbquestnpc qn ON qn.npc_id=m.npc_id AND qn.zone_short='" . addslashes($aZone) . "'
+			WHERE m.encounter_id=$eid
+			ORDER BY FIELD(m.role,'town','escort','rooted','partner','boss','governor','member','wave_type'), m.npc_id");
+		while ($mres && ($mr = mysqli_fetch_assoc($mres))) {
+			$er['members'][] = $mr;
+			if ($mr['role'] !== 'wave_type') {
+				$encounterMemberNpcIds[(int)$mr['npc_id']] = true;
+			}
+		}
+		if ($mres) {
+			mysqli_free_result($mres);
+		}
+		$edgeCnt = (int)GetFieldByQuery('c', "SELECT COUNT(*) AS c FROM $tbquestscriptedge WHERE encounter_id=$eid");
+		$er['edge_count'] = $edgeCnt;
+		$waveCnt = (int)GetFieldByQuery('c', "SELECT COUNT(DISTINCT to_npc_id) AS c FROM $tbquestscriptedge
+			WHERE encounter_id=$eid AND trigger_kind='timer' AND confidence IN ('table_field','choose_random')");
+		$er['wave_types'] = $waveCnt;
+		$encounters[] = $er;
+	}
+	if ($eres) {
+		mysqli_free_result($eres);
+	}
+}
+
+if ($rows == 0 && count($encounters) === 0) {
 	print "<p>No quest NPCs found. Import Lua quests or broaden the search.</p>";
 } else {
 	if ($aZone != "") {
@@ -119,30 +164,103 @@ if ($rows == 0) {
 	if ($truncated) {
 		print "<p>Showing the first $maxRows quest NPCs. Pick a zone or search by name or item to narrow the list.</p>";
 	}
-	print "<ul class='quest-npc-list'>";
-	$shown = 0;
-	while ($shown < $rows && ($row = mysqli_fetch_assoc($result))) {
-		$shown++;
+
+	foreach ($encounters as $er) {
+		$eid = (int)$er['id'];
+		print "<div class='quest-encounter-section' id='encounter-$eid'>";
+		print "<h4>" . htmlspecialchars($er['display_name']) . "</h4>";
 		$meta = array();
-		$trades = (int)$row['trade_count'];
-		$says = (int)$row['say_count'];
-		if ($trades > 0) {
-			$meta[] = $trades . ($trades == 1 ? ' turn-in' : ' turn-ins');
+		if ((int)$er['edge_count'] > 0) {
+			$meta[] = (int)$er['edge_count'] . ' script edges';
 		}
-		if ($says > 0) {
-			$meta[] = $says . ($says == 1 ? ' dialogue line' : ' dialogue lines');
+		if ((int)$er['wave_types'] > 0) {
+			$meta[] = (int)$er['wave_types'] . ' wave NPC types';
 		}
-		print "<li><a href='{$root_url}quests/index.php?npc_id=" . (int)$row['npc_id'] . "&zone=" . urlencode($row['zone_short']) . "'>" .
-			htmlspecialchars(quest_npc_display_name($row['npc_name'])) . "</a>";
+		if (!empty($er['script_file'])) {
+			$meta[] = $er['script_file'];
+		}
 		if ($meta) {
-			print "<span class='quest-npc-meta'>" . implode(' · ', $meta) . "</span>";
+			print "<p class='quest-npc-meta'>" . htmlspecialchars(implode(' · ', $meta)) . "</p>";
 		}
-		if ($aZone == '') {
-			print "<span class='quest-npc-zone'>" . htmlspecialchars($row['long_name'] ? $row['long_name'] : $row['zone_short']) . "</span>";
+		quest_print_encounter_walkthrough($db, $eid);
+		print "<ul class='quest-npc-list quest-encounter-members'>";
+		$waveHidden = array();
+		foreach ($er['members'] as $mr) {
+			if ($mr['role'] === 'wave_type') {
+				$waveHidden[] = $mr;
+				continue;
+			}
+			$npcId = (int)$mr['npc_id'];
+			$label = $mr['npc_name'] ? quest_npc_display_name($mr['npc_name']) : ('NPC ' . $npcId);
+			$hasPage = ($mr['npc_name'] !== null && $mr['npc_name'] !== '');
+			print "<li>";
+			if ($hasPage) {
+				print "<a href='{$root_url}quests/index.php?npc_id=$npcId&zone=" . urlencode($aZone) . "'>" . htmlspecialchars($label) . "</a>";
+			} else {
+				print "<a href='{$root_url}npc.php?id=$npcId'>" . htmlspecialchars($label) . "</a>";
+			}
+			print " <span class='quest-npc-meta'>" . htmlspecialchars($mr['role']);
+			$bits = array();
+			if ((int)$mr['trade_count'] > 0) {
+				$bits[] = (int)$mr['trade_count'] . ' turn-in' . ((int)$mr['trade_count'] == 1 ? '' : 's');
+			}
+			if ((int)$mr['say_count'] > 0) {
+				$bits[] = (int)$mr['say_count'] . ' dialogue';
+			}
+			if ($bits) {
+				print ' · ' . implode(' · ', $bits);
+			}
+			print "</span></li>";
 		}
-		print "</li>";
+		print "</ul>";
+		if (count($waveHidden) > 0) {
+			print "<details class='quest-wave-npcs'><summary>Wave NPCs (" . count($waveHidden) . ")</summary><ul class='quest-npc-list'>";
+			foreach ($waveHidden as $mr) {
+				$npcId = (int)$mr['npc_id'];
+				$n = GetFieldByQuery('name', "SELECT name FROM npc_types WHERE id=$npcId");
+				$label = $n ? ReadableNpcName($n) : ('NPC ' . $npcId);
+				print "<li><a href='{$root_url}npc.php?id=$npcId'>" . htmlspecialchars($label) . "</a></li>";
+			}
+			print "</ul></details>";
+		}
+		print "</div>";
 	}
-	print "</ul>";
+
+	$other = array();
+	foreach ($allRows as $row) {
+		if ($aZone != '' && isset($encounterMemberNpcIds[(int)$row['npc_id']])) {
+			continue;
+		}
+		$other[] = $row;
+	}
+	if (count($encounters) > 0 && count($other) > 0) {
+		print "<h4>Other quest NPCs</h4>";
+	}
+	if (count($other) > 0 || count($encounters) === 0) {
+		$list = count($encounters) > 0 ? $other : $allRows;
+		print "<ul class='quest-npc-list'>";
+		foreach ($list as $row) {
+			$meta = array();
+			$trades = (int)$row['trade_count'];
+			$says = (int)$row['say_count'];
+			if ($trades > 0) {
+				$meta[] = $trades . ($trades == 1 ? ' turn-in' : ' turn-ins');
+			}
+			if ($says > 0) {
+				$meta[] = $says . ($says == 1 ? ' dialogue line' : ' dialogue lines');
+			}
+			print "<li><a href='{$root_url}quests/index.php?npc_id=" . (int)$row['npc_id'] . "&zone=" . urlencode($row['zone_short']) . "'>" .
+				htmlspecialchars(quest_npc_display_name($row['npc_name'])) . "</a>";
+			if ($meta) {
+				print "<span class='quest-npc-meta'>" . implode(' · ', $meta) . "</span>";
+			}
+			if ($aZone == '') {
+				print "<span class='quest-npc-zone'>" . htmlspecialchars($row['long_name'] ? $row['long_name'] : $row['zone_short']) . "</span>";
+			}
+			print "</li>";
+		}
+		print "</ul>";
+	}
 }
 
 print "</div></div>"; // container, #main

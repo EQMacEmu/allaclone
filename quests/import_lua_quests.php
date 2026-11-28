@@ -192,6 +192,9 @@ $QUEST_TABLES = array(
 	'quest_trade',
 	'quest_spawn',
 	'quest_death_spawn',
+	'quest_script_edge',
+	'quest_encounter_member',
+	'quest_encounter',
 	'quest_npc',
 	'quest_items',
 	'quest_import_meta',
@@ -383,6 +386,23 @@ function ensure_live_schema($db) {
 	if (!isset($have['effect_notes'])) {
 		sql_or_die($db, "ALTER TABLE quest_trade ADD COLUMN `effect_notes` varchar(512) NOT NULL DEFAULT ''", "alter quest_trade.effect_notes");
 	}
+	// Upgrade quest_import_meta counts for encounters / script edges.
+	if (table_exists($db, 'quest_import_meta')) {
+		$res = mysqli_query($db, "SHOW COLUMNS FROM quest_import_meta");
+		$metaHave = array();
+		if ($res) {
+			while ($row = mysqli_fetch_assoc($res)) {
+				$metaHave[$row['Field']] = true;
+			}
+			mysqli_free_result($res);
+		}
+		if (!isset($metaHave['encounter_count'])) {
+			sql_or_die($db, "ALTER TABLE quest_import_meta ADD COLUMN `encounter_count` int(11) NOT NULL DEFAULT '0'", "alter quest_import_meta.encounter_count");
+		}
+		if (!isset($metaHave['edge_count'])) {
+			sql_or_die($db, "ALTER TABLE quest_import_meta ADD COLUMN `edge_count` int(11) NOT NULL DEFAULT '0'", "alter quest_import_meta.edge_count");
+		}
+	}
 }
 
 function drop_staging_tables($db, $tables) {
@@ -445,6 +465,13 @@ function seed_staging_from_live_except_zones($db, $zoneFilter) {
 		WHERE LOWER(n.zone_short) NOT IN ($notIn)", "seed quest_say_branch_stg");
 	sql_or_die($db, "INSERT INTO quest_spawn_stg SELECT * FROM quest_spawn WHERE LOWER(zone_short) NOT IN ($notIn)", "seed quest_spawn_stg");
 	sql_or_die($db, "INSERT INTO quest_death_spawn_stg SELECT * FROM quest_death_spawn WHERE LOWER(zone_short) NOT IN ($notIn)", "seed quest_death_spawn_stg");
+	if (table_exists($db, 'quest_encounter')) {
+		sql_or_die($db, "INSERT INTO quest_encounter_stg SELECT * FROM quest_encounter WHERE LOWER(zone_short) NOT IN ($notIn)", "seed quest_encounter_stg");
+		sql_or_die($db, "INSERT INTO quest_encounter_member_stg SELECT m.* FROM quest_encounter_member m
+			JOIN quest_encounter e ON e.id = m.encounter_id
+			WHERE LOWER(e.zone_short) NOT IN ($notIn)", "seed quest_encounter_member_stg");
+		sql_or_die($db, "INSERT INTO quest_script_edge_stg SELECT * FROM quest_script_edge WHERE LOWER(zone_short) NOT IN ($notIn)", "seed quest_script_edge_stg");
+	}
 	seed_quest_items_stg_from_live($db, $notIn);
 }
 
@@ -473,7 +500,11 @@ function live_meta_counts($db) {
 
 function staging_counts($db) {
 	$out = array();
-	foreach (array('quest_npc', 'quest_trade', 'quest_say_branch', 'quest_spawn', 'quest_death_spawn', 'quest_items') as $t) {
+	foreach (array('quest_npc', 'quest_trade', 'quest_say_branch', 'quest_spawn', 'quest_death_spawn', 'quest_encounter', 'quest_script_edge', 'quest_items') as $t) {
+		if (!table_exists($db, $t . '_stg') && !table_exists($db, $t)) {
+			$out[$t] = 0;
+			continue;
+		}
 		$r = mysqli_query($db, "SELECT COUNT(*) AS c FROM `{$t}_stg`");
 		$out[$t] = ($r && ($row = mysqli_fetch_assoc($r))) ? (int)$row['c'] : 0;
 		if ($r) mysqli_free_result($r);
@@ -510,7 +541,7 @@ function swap_staging_to_live($db, $tables, &$liveReplaced) {
 	drop_old_tables($db, $tables);
 }
 
-function content_signature($npcRows, $spawnRows, $deathSpawnRows = array()) {
+function content_signature($npcRows, $spawnRows, $deathSpawnRows = array(), $encounterRows = array(), $scriptEdgeRows = array()) {
 	$bits = array();
 	$keys = array_keys($npcRows);
 	sort($keys);
@@ -523,6 +554,10 @@ function content_signature($npcRows, $spawnRows, $deathSpawnRows = array()) {
 	$dk = array_keys($deathSpawnRows);
 	sort($dk);
 	$bits[] = 'death_spawns:' . implode(',', $dk);
+	$ek = array_keys($encounterRows);
+	sort($ek);
+	$bits[] = 'encounters:' . implode(',', $ek);
+	$bits[] = 'edges:' . count($scriptEdgeRows);
 	return substr(sha1(implode(';', $bits)), 0, 16);
 }
 
@@ -546,11 +581,14 @@ if ($zoneFilter && count($zones) === 0) {
 $stats = array(
 	'zones' => 0, 'npcs' => 0, 'trades' => 0, 'says' => 0, 'hits' => 0, 'reqs' => 0,
 	'skipped_items' => 0, 'spawns' => 0, 'death_spawns' => 0, 'skipped_bindings' => 0,
+	'encounters' => 0, 'script_edges' => 0,
 );
 
 $npcRows = array();
 $spawnRows = array();
 $deathSpawnRows = array();
+$encounterRows = array(); // key zone|encounter_key => row
+$scriptEdgeRows = array(); // list
 $allUnsupportedHints = array();
 
 /**
@@ -616,6 +654,52 @@ function attach_trades_to_npc(&$npcRows, $key, $trades) {
 	}
 }
 
+/**
+ * Collect encounter identity, members, and script edges from a parse result.
+ * Primary members (non-wave_type) get quest_npc rows when present in npc_types.
+ */
+function collect_encounter_rows(&$encounterRows, &$scriptEdgeRows, &$npcRows, $zn, $parsed, $npcMaps, $zoneIds, $spawnZones, $scriptRel) {
+	if (empty($parsed['encounter']) || empty($parsed['encounter']['encounter_key'])) {
+		return;
+	}
+	$enc = $parsed['encounter'];
+	$ek = $zn . '|' . $enc['encounter_key'];
+	if (!isset($encounterRows[$ek])) {
+		$encounterRows[$ek] = array(
+			'zone_short' => $zn,
+			'encounter_key' => $enc['encounter_key'],
+			'display_name' => $enc['display_name'],
+			'script_file' => $enc['script_file'],
+			'members' => array(), // npc_id => role
+		);
+	}
+	foreach ($parsed['encounter_members'] as $m) {
+		$npcId = (int)$m['npc_id'];
+		$role = $m['role'];
+		if (!isset($encounterRows[$ek]['members'][$npcId]) || $role !== 'wave_type') {
+			// Prefer more specific roles over wave_type
+			if (!isset($encounterRows[$ek]['members'][$npcId])
+				|| $encounterRows[$ek]['members'][$npcId] === 'member'
+				|| $encounterRows[$ek]['members'][$npcId] === 'wave_type') {
+				$encounterRows[$ek]['members'][$npcId] = $role;
+			}
+		}
+		if ($role === 'wave_type') {
+			continue;
+		}
+		if (!npc_in_zone($npcId, $zn, $zoneIds, $spawnZones) || !isset($npcMaps['by_id'][$npcId])) {
+			continue;
+		}
+		ensure_quest_npc_row($npcRows, $zn, $npcId, $npcMaps['by_id'][$npcId], $scriptRel);
+	}
+	foreach ($parsed['script_edges'] as $edge) {
+		$row = $edge;
+		$row['zone_short'] = $zn;
+		$row['encounter_key'] = $enc['encounter_key'];
+		$scriptEdgeRows[] = $row;
+	}
+}
+
 foreach ($zones as $zone) {
 	$zn = $zone['name'];
 	$files = collect_lua_files($zone['path']);
@@ -645,8 +729,9 @@ foreach ($zones as $zone) {
 		$hasNamed = !empty($parsed['has_named_say_trade']);
 		$stemTargets = resolve_stem_npcs($file['stem'], $zn, $npcMaps, $zoneIds, $spawnZones);
 		$deathEdges = isset($parsed['death_spawns']) ? $parsed['death_spawns'] : array();
+		$hasEncounter = !empty($parsed['encounter']['encounter_key']);
 
-		if ($hasNamed) {
+		if ($hasNamed || $hasEncounter) {
 			// Per-NPC content from named Event.say / Event.trade only.
 			$namedTargets = array();
 			foreach ($parsed['npc_content'] as $npcId => $bag) {
@@ -672,11 +757,14 @@ foreach ($zones as $zone) {
 					break;
 				}
 			}
-			if (count($namedTargets) === 0 && count($stemTargets) === 0 && !$hasDeathSources) {
+			if (count($namedTargets) === 0 && count($stemTargets) === 0 && !$hasDeathSources && !$hasEncounter) {
 				if (ctype_digit($file['stem']) || count($parsed['registered_npc_ids']) > 0) {
 					$stats['skipped_bindings']++;
 				}
 				continue;
+			}
+			if ($hasEncounter) {
+				collect_encounter_rows($encounterRows, $scriptEdgeRows, $npcRows, $zn, $parsed, $npcMaps, $zoneIds, $spawnZones, $file['rel']);
 			}
 			foreach ($namedTargets as $npcId => $meta) {
 				$key = ensure_quest_npc_row($npcRows, $zn, $npcId, $meta, $file['rel']);
@@ -707,7 +795,10 @@ foreach ($zones as $zone) {
 
 		// Classic scripts: stem + register_npc_event ids share file content.
 		$targets = resolve_script_npcs($file['stem'], $zn, $parsed['registered_npc_ids'], $npcMaps, $zoneIds, $spawnZones);
-		if (count($targets) === 0 && count($deathEdges) === 0) {
+		if ($hasEncounter) {
+			collect_encounter_rows($encounterRows, $scriptEdgeRows, $npcRows, $zn, $parsed, $npcMaps, $zoneIds, $spawnZones, $file['rel']);
+		}
+		if (count($targets) === 0 && count($deathEdges) === 0 && !$hasEncounter) {
 			if (ctype_digit($file['stem']) || count($parsed['registered_npc_ids']) > 0) {
 				$stats['skipped_bindings']++;
 			}
@@ -732,7 +823,7 @@ foreach ($zones as $zone) {
 	fwrite(STDOUT, "  scanned $zn (" . count($files) . " lua)\n");
 }
 
-$sig = content_signature($npcRows, $spawnRows, $deathSpawnRows);
+$sig = content_signature($npcRows, $spawnRows, $deathSpawnRows, $encounterRows, $scriptEdgeRows);
 $zoneLabel = $zoneFilter ? implode(',', array_keys($zoneFilter)) : '*';
 $hintAgg = aggregate_unsupported_hints($allUnsupportedHints);
 
@@ -765,7 +856,7 @@ if ($dryRun) {
 		$tradeN += count($row['trades']);
 		$sayN += count($row['say_branches']);
 	}
-	fwrite(STDOUT, "Dry run: would write " . count($npcRows) . " scanned quest NPCs, $tradeN trades, $sayN says, " . count($spawnRows) . " quest spawn points, " . count($deathSpawnRows) . " death→spawn edges");
+	fwrite(STDOUT, "Dry run: would write " . count($npcRows) . " scanned quest NPCs, $tradeN trades, $sayN says, " . count($spawnRows) . " quest spawn points, " . count($deathSpawnRows) . " death→spawn edges, " . count($encounterRows) . " encounters, " . count($scriptEdgeRows) . " script edges");
 	if ($zoneFilter) {
 		fwrite(STDOUT, " (subset merge preserves other live zones)");
 	}
@@ -999,17 +1090,66 @@ try {
 		$stats['death_spawns']++;
 	}
 
+	// Encounters + members + script edges (encounter_id assigned after insert).
+	$encounterIdByKey = array(); // zone|key => staging id
+	foreach ($encounterRows as $ek => $erow) {
+		$zn = sql_escape($db, $erow['zone_short']);
+		$key = sql_escape($db, substr($erow['encounter_key'], 0, 64));
+		$dname = sql_escape($db, substr($erow['display_name'], 0, 128));
+		$sf = sql_escape($db, substr($erow['script_file'], 0, 255));
+		sql_or_die($db, "INSERT INTO quest_encounter_stg (zone_short,encounter_key,display_name,script_file)
+			VALUES ('$zn','$key','$dname','$sf')", "quest_encounter_stg");
+		$eid = (int)mysqli_insert_id($db);
+		$encounterIdByKey[$ek] = $eid;
+		foreach ($erow['members'] as $npcId => $role) {
+			$npcId = (int)$npcId;
+			$roleEsc = sql_escape($db, substr($role, 0, 32));
+			sql_or_die($db, "INSERT INTO quest_encounter_member_stg (encounter_id,npc_id,role)
+				VALUES ($eid,$npcId,'$roleEsc')", "quest_encounter_member_stg");
+		}
+		$stats['encounters']++;
+	}
+	foreach ($scriptEdgeRows as $edge) {
+		$ek = $edge['zone_short'] . '|' . $edge['encounter_key'];
+		if (!isset($encounterIdByKey[$ek])) {
+			continue;
+		}
+		$eid = (int)$encounterIdByKey[$ek];
+		$zn = sql_escape($db, $edge['zone_short']);
+		$from = ($edge['from_npc_id'] === null || $edge['from_npc_id'] === '') ? 'NULL' : (int)$edge['from_npc_id'];
+		$to = ($edge['to_npc_id'] === null || $edge['to_npc_id'] === '') ? 'NULL' : (int)$edge['to_npc_id'];
+		$edgeKind = sql_escape($db, substr($edge['edge_kind'], 0, 32));
+		$trigKind = sql_escape($db, substr($edge['trigger_kind'], 0, 32));
+		$trigDet = sql_escape($db, substr($edge['trigger_detail'], 0, 64));
+		$ck = sql_escape($db, substr(isset($edge['call_kind']) ? $edge['call_kind'] : '', 0, 32));
+		$conf = sql_escape($db, substr(isset($edge['confidence']) ? $edge['confidence'] : '', 0, 32));
+		$sf = sql_escape($db, substr($edge['script_file'], 0, 255));
+		$ln = (int)$edge['line_no'];
+		if ($edge['x'] === null || $edge['y'] === null) {
+			$xyz = 'NULL,NULL,NULL,NULL';
+		} else {
+			$h = ($edge['heading'] === null) ? 'NULL' : (float)$edge['heading'];
+			$xyz = ((float)$edge['x']) . ',' . ((float)$edge['y']) . ',' . ((float)$edge['z']) . ',' . $h;
+		}
+		sql_or_die($db, "INSERT INTO quest_script_edge_stg (zone_short,encounter_id,from_npc_id,to_npc_id,edge_kind,trigger_kind,trigger_detail,call_kind,x,y,z,heading,confidence,script_file,line_no)
+			VALUES ('$zn',$eid,$from,$to,'$edgeKind','$trigKind','$trigDet','$ck',$xyz,'$conf','$sf',$ln)", "quest_script_edge_stg");
+		$stats['script_edges']++;
+	}
+
 	// Rebuild item index rows for seeded (non-filtered) zones already in staging.
 	// Meta row for this import.
 	$rootEsc = sql_escape($db, substr($questRoot, 0, 512));
 	$zonesEsc = sql_escape($db, substr($zoneLabel, 0, 512));
 	$sigEsc = sql_escape($db, $sig);
-	$npcC = (int)staging_counts($db)['quest_npc'];
-	$tradeC = (int)staging_counts($db)['quest_trade'];
-	$sayC = (int)staging_counts($db)['quest_say_branch'];
-	$spawnC = (int)staging_counts($db)['quest_spawn'];
-	sql_or_die($db, "INSERT INTO quest_import_meta_stg (id,imported_at,importer_version,quest_root,zones,npc_count,trade_count,say_count,spawn_count,content_signature)
-		VALUES (1,NOW(),'" . sql_escape($db, $IMPORT_VERSION) . "','$rootEsc','$zonesEsc',$npcC,$tradeC,$sayC,$spawnC,'$sigEsc')", "meta_stg");
+	$countsNow = staging_counts($db);
+	$npcC = (int)$countsNow['quest_npc'];
+	$tradeC = (int)$countsNow['quest_trade'];
+	$sayC = (int)$countsNow['quest_say_branch'];
+	$spawnC = (int)$countsNow['quest_spawn'];
+	$encC = isset($countsNow['quest_encounter']) ? (int)$countsNow['quest_encounter'] : 0;
+	$edgeC = isset($countsNow['quest_script_edge']) ? (int)$countsNow['quest_script_edge'] : 0;
+	sql_or_die($db, "INSERT INTO quest_import_meta_stg (id,imported_at,importer_version,quest_root,zones,npc_count,trade_count,say_count,spawn_count,encounter_count,edge_count,content_signature)
+		VALUES (1,NOW(),'" . sql_escape($db, $IMPORT_VERSION) . "','$rootEsc','$zonesEsc',$npcC,$tradeC,$sayC,$spawnC,$encC,$edgeC,'$sigEsc')", "meta_stg");
 
 	if ($failAfter === 'validate') {
 		throw new RuntimeException("Injected failure at validate");
@@ -1017,7 +1157,9 @@ try {
 
 	$finalCounts = validate_staging($db, $zoneFilter, $forceIncomplete, $prior);
 	$deathC = isset($finalCounts['quest_death_spawn']) ? (int)$finalCounts['quest_death_spawn'] : 0;
-	fwrite(STDOUT, "Validation OK: staging npcs={$finalCounts['quest_npc']} trades={$finalCounts['quest_trade']} spawns={$finalCounts['quest_spawn']} death_spawns=$deathC\n");
+	$encFinal = isset($finalCounts['quest_encounter']) ? (int)$finalCounts['quest_encounter'] : 0;
+	$edgeFinal = isset($finalCounts['quest_script_edge']) ? (int)$finalCounts['quest_script_edge'] : 0;
+	fwrite(STDOUT, "Validation OK: staging npcs={$finalCounts['quest_npc']} trades={$finalCounts['quest_trade']} spawns={$finalCounts['quest_spawn']} death_spawns=$deathC encounters=$encFinal edges=$edgeFinal\n");
 	fwrite(STDOUT, "Swapping staging -> live via RENAME TABLE...\n");
 	swap_staging_to_live($db, $QUEST_TABLES, $liveReplaced);
 } catch (Exception $e) {
@@ -1036,7 +1178,7 @@ try {
 	exit(1);
 }
 
-fwrite(STDOUT, "Done. zones={$stats['zones']} npcs={$stats['npcs']} trades={$stats['trades']} says={$stats['says']} faction_hits={$stats['hits']} faction_reqs={$stats['reqs']} quest_spawns={$stats['spawns']} death_spawns={$stats['death_spawns']} skipped_unknown_items={$stats['skipped_items']} skipped_bindings={$stats['skipped_bindings']} signature=$sig\n");
+fwrite(STDOUT, "Done. zones={$stats['zones']} npcs={$stats['npcs']} trades={$stats['trades']} says={$stats['says']} faction_hits={$stats['hits']} faction_reqs={$stats['reqs']} quest_spawns={$stats['spawns']} death_spawns={$stats['death_spawns']} encounters={$stats['encounters']} script_edges={$stats['script_edges']} skipped_unknown_items={$stats['skipped_items']} skipped_bindings={$stats['skipped_bindings']} signature=$sig\n");
 print_unsupported_report($hintAgg);
 mysqli_close($db);
 exit(0);

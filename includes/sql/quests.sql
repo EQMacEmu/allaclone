@@ -158,6 +158,55 @@ CREATE TABLE IF NOT EXISTS `quest_items` (
   KEY `npc_id` (`npc_id`)
 ) ENGINE=MyISAM DEFAULT CHARSET=latin1;
 
+-- Encounter identity (encounters/*.lua / register_npc_event name).
+CREATE TABLE IF NOT EXISTS `quest_encounter` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `zone_short` varchar(64) NOT NULL DEFAULT '',
+  `encounter_key` varchar(64) NOT NULL DEFAULT '',
+  `display_name` varchar(128) NOT NULL DEFAULT '',
+  `script_file` varchar(255) NOT NULL DEFAULT '',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `zone_key` (`zone_short`,`encounter_key`),
+  KEY `zone_short` (`zone_short`)
+) ENGINE=MyISAM DEFAULT CHARSET=latin1;
+
+CREATE TABLE IF NOT EXISTS `quest_encounter_member` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `encounter_id` int(11) NOT NULL DEFAULT '0',
+  `npc_id` int(11) NOT NULL DEFAULT '0',
+  `role` varchar(32) NOT NULL DEFAULT '',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `enc_npc` (`encounter_id`,`npc_id`),
+  KEY `npc_id` (`npc_id`),
+  KEY `encounter_id` (`encounter_id`)
+) ENGINE=MyISAM DEFAULT CHARSET=latin1;
+
+-- Generalized encounter control-flow edges (signal/timer/waypoint/trade/death).
+-- Not death→spawn; those stay in quest_death_spawn.
+CREATE TABLE IF NOT EXISTS `quest_script_edge` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `zone_short` varchar(64) NOT NULL DEFAULT '',
+  `encounter_id` int(11) NOT NULL DEFAULT '0',
+  `from_npc_id` int(11) DEFAULT NULL,
+  `to_npc_id` int(11) DEFAULT NULL,
+  `edge_kind` varchar(32) NOT NULL DEFAULT '',
+  `trigger_kind` varchar(32) NOT NULL DEFAULT '',
+  `trigger_detail` varchar(64) NOT NULL DEFAULT '',
+  `call_kind` varchar(32) NOT NULL DEFAULT '',
+  `x` double DEFAULT NULL,
+  `y` double DEFAULT NULL,
+  `z` double DEFAULT NULL,
+  `heading` double DEFAULT NULL,
+  `confidence` varchar(32) NOT NULL DEFAULT '',
+  `script_file` varchar(255) NOT NULL DEFAULT '',
+  `line_no` int(11) NOT NULL DEFAULT '0',
+  PRIMARY KEY (`id`),
+  KEY `encounter_id` (`encounter_id`),
+  KEY `zone_short` (`zone_short`),
+  KEY `from_npc_id` (`from_npc_id`),
+  KEY `to_npc_id` (`to_npc_id`)
+) ENGINE=MyISAM DEFAULT CHARSET=latin1;
+
 -- Last successful import manifest (source version / counts).
 CREATE TABLE IF NOT EXISTS `quest_import_meta` (
   `id` int(11) NOT NULL DEFAULT '1',
@@ -169,6 +218,8 @@ CREATE TABLE IF NOT EXISTS `quest_import_meta` (
   `trade_count` int(11) NOT NULL DEFAULT '0',
   `say_count` int(11) NOT NULL DEFAULT '0',
   `spawn_count` int(11) NOT NULL DEFAULT '0',
+  `encounter_count` int(11) NOT NULL DEFAULT '0',
+  `edge_count` int(11) NOT NULL DEFAULT '0',
   `content_signature` varchar(64) NOT NULL DEFAULT '',
   PRIMARY KEY (`id`)
 ) ENGINE=MyISAM DEFAULT CHARSET=latin1;

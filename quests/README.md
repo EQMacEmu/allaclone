@@ -66,11 +66,16 @@ From each zone’s `*.lua` scripts:
 - Named / inline encounter handlers: `eq.register_npc_event(..., Event.say|Event.trade|Event.death*, <npc_id|local const>, Callback|function(...) ... end)` — dialogue/trades attributed **only** to that NPC id; death handlers yield `quest_death_spawn` edges (spawn/combat registrations do not inherit quest content)
 - `for _, id in ipairs(local_int_array)` registrations expand to each literal array id
 - Death→spawn edges into `quest_death_spawn`: classic `event_death` / `event_death_complete`, named and **inline** `Event.death` / `Event.death_complete` callbacks with direct `spawn2` / `unique_spawn`, plus **one-level** helper call-graph (e.g. `ActivateAvatar(fake, real)` whose body spawns `real`) (literal or local-const NPC id; literal coords kept, corpse/`GetX` coords stored as NULL)
+- Death `spawn2` / `unique_spawn` whose NPC arg is `eq.ChooseRandom(id[, id…])` with **literal or local-const** ids: one `quest_death_spawn` candidate edge per distinct id (coords always NULL). Unresolvable ChooseRandom args or `math.random` NPC args stay `dynamic_death_spawn` hints
+- **Encounter control-flow:** `encounters/*.lua` (and `eq.register_npc_event("Name", …)`) produce `quest_encounter` / `quest_encounter_member` / `quest_script_edge` via a bounded signal/timer/waypoint/trade/death walk (`lua_quest_encounter_extract.php`). Wave/SPAWNS/WAVES tables become **candidate** timer spawn edges (`confidence=table_field`), never `quest_death_spawn`. Death→`eq.signal` is a script edge, not “On death spawns.”
 - **Sirran exception:** `quests/manual_sirran.php` adds timer / combat notes for `airplane/encounters/Sirran.lua` (death→spawn comes from generic extraction)
+- **PotimeB exception:** `quests/manual_potimeb.php` adds phase / trial / shadow-loot notes for `potimeb/encounters/Phase*.lua` where opaque state remains; structural signal/spawn edges come from the encounter walker when present
 - Literal `eq.spawn2` / `eq.unique_spawn` (and `quest::` equivalents) with numeric x/y/z into `quest_spawn`
 - Literal `MovePC(zone, x, y, z[, h])` on the player (`e.other` / `e.self` / `CastToClient()`): annotated on say/`event_enter` branches and on turn-ins via `quest_trade.effect_notes` (non-literal destinations are hinted, not invented)
 
 Scripts bind to `npc_types.id` the way the server loads them: `<npc_id>.lua`, or `<npc_name>.lua` matched against NPCs belonging to that zone (id range or a spawn point there). Classic scripts may also bind ids from `eq.register_npc_event` **that also belong to the zone**. Encounter scripts with named say/trade callbacks bind those NPC ids only (not every registered event target).
+
+**Zone bestiary / Equipment (not quest Lua):** `zone.php` lists NPCs by `npc_types.id DIV 1000` and zone equipment from `loottable_id` → lootdrop → items. Encounter-only NPCs still appear in the bestiary (often marked `***` when they have no spawn2). Script-only loot modifiers (e.g. potime shadow `ClearItemList`) are overlay notes only — AllaClone does **not** invent Equipment rows from Lua.
 
 Dry-run and final import summaries report aggregated `unsupported_hints` (by kind and top scripts). No schema change is required for diagnostics.
 
@@ -81,7 +86,10 @@ Dry-run and final import summaries report aggregated `unsupported_hints` (by kin
 - `eq.ChooseRandom` / `math.random` item slots (not recorded as guaranteed rewards; literal items with random coins may be kept with a partial hint)
 - Dynamic spawn coords (`GetX()` etc.) for `quest_spawn` map points (death edges still record the NPC link with NULL coords)
 - Helper death spawns beyond one call level, or helpers whose spawn NPC id cannot be bound from call args
-- `eq.ChooseRandom` / non-literal NPC ids in death `spawn2` / `unique_spawn`
+- `eq.ChooseRandom` / non-literal NPC ids in death `spawn2` / `unique_spawn` when ChooseRandom args cannot all resolve to literal/local-const ints
+- Nested wave / MOBS table registrations (`pairs`, `ipairs` of tables) — use manual overlays for phase notes; flat `ipairs(local_int_array)` still expands
+- Signal / HP / timer–driven spawns (not death handlers) — potime uses `manual_potimeb.php` notes
+- Inventing zone Equipment / loottable rows from Lua
 - `register_npc_event` NPC ids that are bare loop variables **outside** `for _, id in ipairs(local_int_array)`
 - Deep nesting beyond the indent heuristic
 
@@ -89,4 +97,4 @@ Treat summaries as approximate. Fixture tests live under `quests/tests/`.
 
 ## Tables
 
-Defined in `includes/sql/quests.sql` (`quest_npc`, `quest_trade*`, `quest_faction_*`, `quest_say_branch`, `quest_spawn`, `quest_death_spawn`, `quest_items`, `quest_import_meta`).
+Defined in `includes/sql/quests.sql` (`quest_npc`, `quest_trade*`, `quest_faction_*`, `quest_say_branch`, `quest_spawn`, `quest_death_spawn`, `quest_encounter`, `quest_encounter_member`, `quest_script_edge`, `quest_items`, `quest_import_meta`).

@@ -1,4 +1,4 @@
-﻿<?php
+<?php
 
 /** Displays the NPC identified by 'id' if it is specified and an NPC by this ID exists.
  *  Otherwise queries for the NPCs identified by 'name'. Underscores are considered as spaces and backquotes as minuses,
@@ -552,6 +552,18 @@ if ($npc["npc_spells_id"] > 0) {
 	}
 }
 
+if (function_exists('quest_npc_encounters') && function_exists('quest_encounter_tables_ready') && quest_encounter_tables_ready($db)) {
+	$encs = quest_npc_encounters($db, $id);
+	if (count($encs) > 0) {
+		print "<div class='list-wrapper'><p><strong>Raid / encounter:</strong> ";
+		$bits = array();
+		foreach ($encs as $enc) {
+			$bits[] = '<a href="' . htmlspecialchars($root_url) . 'quests/zones.php?aZone=' . rawurlencode($enc['zone_short']) . '#encounter-' . (int)$enc['id'] . '">'
+				. htmlspecialchars($enc['display_name']) . '</a>';
+		}
+		print implode(', ', $bits) . "</p></div>";
+	}
+}
 quest_print_npc_section($db, $id);
 
 // factions

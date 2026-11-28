@@ -5,13 +5,20 @@
  *
  * Heuristic limits: offline regex / balanced-slice extraction; misses
  * concatenated strings, variable item ids, deep nesting, dynamic spawn /
- * MovePC coords, and non-literal register_npc_event NPC ids outside
- * ipairs(local-int-array) loops.
+ * MovePC coords, nested wave-table registrations, and non-literal
+ * register_npc_event NPC ids outside ipairs(local-int-array) loops.
+ * Death spawn2/unique_spawn with eq.ChooseRandom(literal|local-const ids)
+ * expands to candidate edges (NULL coords); unresolved ChooseRandom /
+ * math.random NPC args remain dynamic_death_spawn hints.
+ * Encounter scripts: signal/timer/waypoint control-flow → script_edges
+ * (see lua_quest_encounter_extract.php); wave tables are candidate pools.
  */
 
 if (!defined('ALLACLONE_LUA_QUEST_EXTRACT')) {
-	define('ALLACLONE_LUA_QUEST_EXTRACT', '1.5.0');
+	define('ALLACLONE_LUA_QUEST_EXTRACT', '1.6.0');
 }
+
+require_once dirname(__FILE__) . '/lua_quest_encounter_extract.php';
 
 function normalize_npc_key($name) {
 	$s = strtolower(str_replace('_', ' ', $name));
@@ -416,6 +423,34 @@ function expand_binding_from_ipairs_loop($text, $binding, $arrays) {
  * Resolves literal or local-const NPC ids; keeps coords only when numeric.
  * $sourceNpcId null = classic handler (importer attributes to stem NPC).
  */
+/**
+ * Resolve eq.ChooseRandom(a, b, …) args to literal/local-const NPC ids.
+ * Returns null when any arg is non-resolvable (caller treats as dynamic).
+ */
+function resolve_choose_random_npc_ids($argList, $locals) {
+	$parts = preg_split('/\s*,\s*/', trim($argList));
+	if ($parts === false || count($parts) === 0) {
+		return null;
+	}
+	$ids = array();
+	$seen = array();
+	foreach ($parts as $part) {
+		$part = trim($part);
+		if ($part === '') {
+			return null;
+		}
+		$v = resolve_lua_int_token($part, $locals);
+		if ($v === null || $v <= 0) {
+			return null;
+		}
+		if (!isset($seen[$v])) {
+			$seen[$v] = true;
+			$ids[] = $v;
+		}
+	}
+	return count($ids) > 0 ? $ids : null;
+}
+
 function extract_spawn_calls_as_death_edges($lines, $rel, $locals, $lineOffset, $eventKind, $sourceNpcId, &$hints = null) {
 	$out = array();
 	$n = count($lines);
@@ -425,13 +460,44 @@ function extract_spawn_calls_as_death_edges($lines, $rel, $locals, $lineOffset, 
 			continue;
 		}
 		$lineNo = $i + 1 + $lineOffset;
-		if (preg_match('/\b(?:eq\.|quest::)(?:spawn2|unique_spawn)\s*\(\s*(?:eq\.)?ChooseRandom\s*\(/i', $line)
-			|| preg_match('/\b(?:eq\.|quest::)(?:spawn2|unique_spawn)\s*\(\s*[^,\)]*math\.random/i', $line)) {
+		if (preg_match('/\b(?:eq\.|quest::)(?:spawn2|unique_spawn)\s*\(\s*[^,\)]*math\.random/i', $line)) {
 			if (is_array($hints)) {
 				$hints[] = array(
 					'kind' => 'dynamic_death_spawn',
 					'line_no' => $lineNo,
 					'script_file' => $rel,
+				);
+			}
+			continue;
+		}
+		if (preg_match('/\b(?:eq\.|quest::)(spawn2|unique_spawn)\s*\(\s*(?:eq\.)?ChooseRandom\s*\(\s*([^)]*)\s*\)\s*,/i', $line, $crm)) {
+			$callKind = strtolower($crm[1]);
+			$candidateIds = resolve_choose_random_npc_ids($crm[2], $locals);
+			if ($candidateIds === null) {
+				if (is_array($hints)) {
+					$hints[] = array(
+						'kind' => 'dynamic_death_spawn',
+						'line_no' => $lineNo,
+						'script_file' => $rel,
+						'detail' => 'ChooseRandom',
+					);
+				}
+				continue;
+			}
+			foreach ($candidateIds as $spawnedId) {
+				$out[] = array(
+					'source_npc_id' => $sourceNpcId,
+					'spawned_npc_id' => $spawnedId,
+					'call_kind' => $callKind,
+					'event_kind' => $eventKind,
+					'x' => null,
+					'y' => null,
+					'z' => null,
+					'heading' => null,
+					'coords_dynamic' => true,
+					'choose_random_candidate' => true,
+					'script_file' => $rel,
+					'line_no' => $lineNo,
 				);
 			}
 			continue;
@@ -719,14 +785,22 @@ function extract_npc_event_bindings($text) {
 	$arrays = extract_lua_local_int_arrays($text);
 	$text = str_replace(array("\r\n", "\r"), "\n", $text);
 	$out = array();
-	$re = '/\beq\.register_npc_event\s*\(\s*[^,]+,\s*Event\.([A-Za-z_][A-Za-z0-9_]*)\s*,\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*/i';
+	$re = '/\beq\.register_npc_event\s*\(\s*(?:"([^"]+)"|\'([^\']+)\'|([^,\s]+))\s*,\s*Event\.([A-Za-z_][A-Za-z0-9_]*)\s*,\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*/i';
 	if (!preg_match_all($re, $text, $matches, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
 		return $out;
 	}
 	$len = strlen($text);
 	foreach ($matches as $m) {
-		$event = strtolower($m[1][0]);
-		$token = $m[2][0];
+		$encounter = '';
+		if ($m[1][0] !== '') {
+			$encounter = $m[1][0];
+		} elseif ($m[2][0] !== '') {
+			$encounter = $m[2][0];
+		} elseif ($m[3][0] !== '') {
+			$encounter = $m[3][0];
+		}
+		$event = strtolower($m[4][0]);
+		$token = $m[5][0];
 		$matchStart = $m[0][1];
 		$i = $matchStart + strlen($m[0][0]);
 		$npcId = null;
@@ -757,6 +831,7 @@ function extract_npc_event_bindings($text) {
 			}
 		}
 		$binding = array(
+			'encounter' => $encounter,
 			'event' => $event,
 			'npc_id' => $npcId,
 			'npc_token' => $token,
@@ -1466,18 +1541,23 @@ function parse_lua_file($path, $rel) {
 	return parse_lua_text($raw, $rel);
 }
 
-/** Optional raw encounter overlays (Sirran timer/combat notes). */
+/** Optional raw encounter overlays (Sirran timer/combat notes, potimeb phases). */
 function apply_manual_quest_overlays(&$parsed, $rel) {
 	static $loaded = false;
 	if (!$loaded) {
-		$manual = dirname(__FILE__) . '/manual_sirran.php';
-		if (is_file($manual)) {
-			require_once $manual;
+		foreach (array('manual_sirran.php', 'manual_potimeb.php') as $file) {
+			$manual = dirname(__FILE__) . '/' . $file;
+			if (is_file($manual)) {
+				require_once $manual;
+			}
 		}
 		$loaded = true;
 	}
 	if (function_exists('apply_sirran_airplane_manual_overlay')) {
 		apply_sirran_airplane_manual_overlay($parsed, $rel);
+	}
+	if (function_exists('apply_potimeb_phases_manual_overlay')) {
+		apply_potimeb_phases_manual_overlay($parsed, $rel);
 	}
 }
 
@@ -1505,6 +1585,9 @@ function parse_lua_text($raw, $rel) {
 		'npc_content' => array(),
 		'has_named_say_trade' => false,
 		'unsupported_hints' => array(),
+		'encounter' => null,
+		'encounter_members' => array(),
+		'script_edges' => array(),
 	);
 
 	$sayLocals = extract_lua_local_int_consts($raw);
@@ -1703,6 +1786,17 @@ function parse_lua_text($raw, $rel) {
 	}
 
 	$result['death_spawns'] = extract_death_spawn_edges($raw, $rel, $result['unsupported_hints']);
+
+	$encGraph = extract_encounter_graph($raw, $rel, $result['unsupported_hints']);
+	if ($encGraph !== null) {
+		$result['encounter'] = array(
+			'encounter_key' => $encGraph['encounter_key'],
+			'display_name' => $encGraph['display_name'],
+			'script_file' => $encGraph['script_file'],
+		);
+		$result['encounter_members'] = $encGraph['members'];
+		$result['script_edges'] = $encGraph['script_edges'];
+	}
 
 	apply_manual_quest_overlays($result, $rel);
 	unset($result['_locals']);
