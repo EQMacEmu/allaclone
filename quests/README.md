@@ -73,7 +73,9 @@ From each zone’s `*.lua` scripts:
 - **Callers exception:** `quests/manual_callers.php` records fungusgrove blargrot→contract start / contract-return stop (GetID loops + table-driven contract ids); waves continue until stop or caller death
 - Literal `eq.spawn2` / `eq.unique_spawn` (and `quest::` equivalents) with numeric x/y/z into `quest_spawn`
 - Trade-branch spawns also store `source_npc_id` / `event_kind=trade` so quest pages can list co-spawns (counts + coords)
-- Literal `eq.move_to(x,y,z[,h[,pause]])` (including `eq.ChooseRandom` arms) into `quest_move_to`, bound via classic `event_timer`/`event_spawn`/`event_combat` or `register_npc_event` callbacks
+- Literal `eq.move_to` / `e.self:MoveTo` / `e.self:CastToNPC():MoveTo` (including `eq.ChooseRandom` arms) into `quest_move_to`, from timer/spawn/combat/**waypoint** callbacks or `register_npc_event`
+- File-wide `Ident:CastToNPC():MoveTo` / `Ident:MoveTo` when `Ident = eq.spawn2(npcId,…)` (or `unique_spawn`) in the same script — covers ring8-style charge helpers
+- Literal `spawn2`/`unique_spawn` **pathgrid** (2nd arg when numeric) into `quest_spawn.pathgrid` for map polylines
 - Literal `eq.set_timer("name", ms)` into `quest_npc_timer` (quest pages surface `depop` as script depop time)
 - Literal `MovePC(zone, x, y, z[, h])` on the player (`e.other` / `e.self` / `CastToClient()`): annotated on say/`event_enter` branches and on turn-ins via `quest_trade.effect_notes` (non-literal destinations are hinted, not invented)
 
@@ -89,8 +91,9 @@ Dry-run and final import summaries report aggregated `unsupported_hints` (by kin
 - Variable / concatenated item ids
 - `eq.ChooseRandom` / `math.random` item slots (not recorded as guaranteed rewards; literal items with random coins may be kept with a partial hint)
 - Dynamic spawn coords (`GetX()` etc.) for `quest_spawn` map points (death edges still record the NPC link with NULL coords)
-- Dynamic `eq.move_to` arguments and non-literal `eq.set_timer` durations (not invented)
-- Spawn2 `pathgrid` / `grid_entries` pathing is unchanged (separate from quest `move_to`)
+- Dynamic `eq.move_to` / `:MoveTo` arguments and non-literal `eq.set_timer` durations (not invented)
+- Handle `MoveTo` without a same-file `Ident = eq.spawn2(npcId,…)` assignment (e.g. MobByNpcTypeID locals) is not bound
+- DB `spawn2.pathgrid` / `grid_entries` still apply; scripted grids also live on `quest_spawn.pathgrid`
 - Helper death spawns beyond one call level, or helpers whose spawn NPC id cannot be bound from call args
 - `eq.ChooseRandom` / non-literal NPC ids in death `spawn2` / `unique_spawn` when ChooseRandom args cannot all resolve to literal/local-const ints
 - Nested wave / MOBS table registrations (`pairs`, `ipairs` of tables) — use manual overlays for phase notes; flat `ipairs(local_int_array)` still expands
@@ -105,12 +108,12 @@ Treat summaries as approximate. Fixture tests live under `quests/tests/`.
 
 Zone encounter cards (`quests/zones.php`) and NPC quest pages (`quests/index.php`) render Brewall Konva maps from **literal** coords already in MySQL:
 
-- `quest_spawn` (including trade co-spawns and encounter-script spawns)
+- `quest_spawn` (including trade co-spawns, encounter-script spawns, and `pathgrid` when the spawn2 2nd arg is literal)
 - `quest_script_edge` spawn2/unique_spawn rows with non-null x/y
 - `quest_death_spawn` rows with literal coords
-- Member `spawn2` / pathgrid and `quest_move_to` pathing for escorts
+- Path polylines for **all** plotted quest NPCs: DB `spawn2` grids, `quest_spawn.pathgrid` → `grid_entries`, and `quest_move_to` / handle `MoveTo` destinations
 
-Dynamic `GetX()` / ChooseRandom positions are never invented. **`potimeb` is excluded** from auto encounter / multi-NPC spawn aggregation (phase scripts stay on `manual_potimeb.php` notes; a Time map would be a separate custom job).
+Dynamic `GetX()` / ChooseRandom positions are never invented. **`potimeb` is excluded** from auto encounter / multi-NPC spawn aggregation (phase scripts stay on `manual_potimeb.php` notes; a Time map would be a separate custom job). Re-import Lua after extractor changes so maps pick up new `quest_move_to` / `pathgrid` rows.
 
 ## Tables
 

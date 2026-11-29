@@ -422,6 +422,9 @@ function ensure_live_schema($db) {
 		if (!isset($spawnHave['event_kind'])) {
 			sql_or_die($db, "ALTER TABLE quest_spawn ADD COLUMN `event_kind` varchar(32) NOT NULL DEFAULT ''", "alter quest_spawn.event_kind");
 		}
+		if (!isset($spawnHave['pathgrid'])) {
+			sql_or_die($db, "ALTER TABLE quest_spawn ADD COLUMN `pathgrid` int(11) NOT NULL DEFAULT '0'", "alter quest_spawn.pathgrid");
+		}
 	}
 }
 
@@ -552,6 +555,9 @@ function merge_quest_spawn_row(&$spawnRows, $sp) {
 		if (!isset($sp['event_kind'])) {
 			$sp['event_kind'] = '';
 		}
+		if (!isset($sp['pathgrid'])) {
+			$sp['pathgrid'] = 0;
+		}
 		$spawnRows[$sk] = $sp;
 		return;
 	}
@@ -566,6 +572,10 @@ function merge_quest_spawn_row(&$spawnRows, $sp) {
 			$spawnRows[$sk]['script_file'] = $sp['script_file'];
 			$spawnRows[$sk]['line_no'] = isset($sp['line_no']) ? (int)$sp['line_no'] : 0;
 		}
+	}
+	$pg = isset($sp['pathgrid']) ? (int)$sp['pathgrid'] : 0;
+	if ($pg > 0 && (int)(isset($spawnRows[$sk]['pathgrid']) ? $spawnRows[$sk]['pathgrid'] : 0) === 0) {
+		$spawnRows[$sk]['pathgrid'] = $pg;
 	}
 }
 
@@ -1209,8 +1219,9 @@ try {
 		$ck = sql_escape($db, substr($sp['call_kind'], 0, 32));
 		$src = isset($sp['source_npc_id']) ? (int)$sp['source_npc_id'] : 0;
 		$ek = sql_escape($db, substr(isset($sp['event_kind']) ? $sp['event_kind'] : '', 0, 32));
-		sql_or_die($db, "INSERT INTO quest_spawn_stg (zone_short,npc_id,x,y,z,heading,script_file,line_no,call_kind,source_npc_id,event_kind)
-			VALUES ('$zn',$npcId,$x,$y,$z,$h,'$sf',$ln,'$ck',$src,'$ek')", "quest_spawn_stg");
+		$pg = isset($sp['pathgrid']) ? (int)$sp['pathgrid'] : 0;
+		sql_or_die($db, "INSERT INTO quest_spawn_stg (zone_short,npc_id,x,y,z,heading,script_file,line_no,call_kind,source_npc_id,event_kind,pathgrid)
+			VALUES ('$zn',$npcId,$x,$y,$z,$h,'$sf',$ln,'$ck',$src,'$ek',$pg)", "quest_spawn_stg");
 		$stats['spawns']++;
 	}
 

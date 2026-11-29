@@ -732,7 +732,8 @@ function extract_literal_quest_spawns($text, $rel) {
 	$lines = explode("\n", $text);
 	$out = array();
 	$seen = array();
-	$re = '/\b(?:eq\.|quest::)(spawn2|unique_spawn)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*,\s*[^,]+,\s*[^,]+,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)(?:\s*,\s*(-?\d+(?:\.\d+)?))?/i';
+	// Capture 2nd arg (pathgrid) when literal/local-const; dynamic grids stay 0.
+	$re = '/\b(?:eq\.|quest::)(spawn2|unique_spawn)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*,\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*,\s*[^,]+\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)(?:\s*,\s*(-?\d+(?:\.\d+)?))?/i';
 	foreach ($lines as $i => $line) {
 		if (!preg_match_all($re, $line, $matches, PREG_SET_ORDER)) {
 			continue;
@@ -750,12 +751,34 @@ function extract_literal_quest_spawns($text, $rel) {
 			if ($npcId <= 0) {
 				continue;
 			}
-			$x = (float)$m[3];
-			$y = (float)$m[4];
-			$z = (float)$m[5];
-			$heading = isset($m[6]) && $m[6] !== '' ? (float)$m[6] : 0.0;
+			$pathgrid = 0;
+			$gridTok = $m[3];
+			if (ctype_digit($gridTok)) {
+				$pathgrid = (int)$gridTok;
+			} elseif (isset($locals[$gridTok])) {
+				$pathgrid = (int)$locals[$gridTok];
+			}
+			if ($pathgrid < 0) {
+				$pathgrid = 0;
+			}
+			$x = (float)$m[4];
+			$y = (float)$m[5];
+			$z = (float)$m[6];
+			$heading = isset($m[7]) && $m[7] !== '' ? (float)$m[7] : 0.0;
 			$key = $npcId . '|' . $x . '|' . $y . '|' . $z;
 			if (isset($seen[$key])) {
+				// Prefer a known pathgrid when upgrading a prior zero.
+				if ($pathgrid > 0) {
+					foreach ($out as &$prev) {
+						if ((int)$prev['npc_id'] === $npcId
+							&& (float)$prev['x'] == $x && (float)$prev['y'] == $y && (float)$prev['z'] == $z
+							&& (int)$prev['pathgrid'] === 0) {
+							$prev['pathgrid'] = $pathgrid;
+							break;
+						}
+					}
+					unset($prev);
+				}
 				continue;
 			}
 			$seen[$key] = true;
@@ -765,6 +788,7 @@ function extract_literal_quest_spawns($text, $rel) {
 				'y' => $y,
 				'z' => $z,
 				'heading' => $heading,
+				'pathgrid' => $pathgrid,
 				'script_file' => $rel,
 				'line_no' => $i + 1,
 				'call_kind' => $callKind,
@@ -776,9 +800,92 @@ function extract_literal_quest_spawns($text, $rel) {
 	return $out;
 }
 
-/** Regex for a single literal eq.move_to(x,y,z[,h[,pause]]). */
+/** Literal x,y,z[,h[,pause]] argument group for move calls. */
+function lua_literal_xyz_move_args_regex() {
+	return '(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)(?:\s*,\s*(-?\d+(?:\.\d+)?))?(?:\s*,\s*(true|false))?';
+}
+
+/** Regex for a single literal eq.move_to / e.self:MoveTo / e.self:CastToNPC():MoveTo. */
 function lua_move_to_call_regex() {
-	return '/\beq\.move_to\s*\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)(?:\s*,\s*(-?\d+(?:\.\d+)?))?(?:\s*,\s*(true|false))?/i';
+	$args = lua_literal_xyz_move_args_regex();
+	return '/(?:\beq\.move_to|\be\.self(?::CastToNPC\(\))?:MoveTo)\s*\(\s*' . $args . '/i';
+}
+
+/** Regex for Ident:MoveTo / Ident:CastToNPC():MoveTo with literal coords. */
+function lua_handle_move_to_call_regex() {
+	$args = lua_literal_xyz_move_args_regex();
+	return '/\b([A-Za-z_][A-Za-z0-9_]*)(?::CastToNPC\(\))?:MoveTo\s*\(\s*' . $args . '/i';
+}
+
+/**
+ * Map spawn handles to npc type ids: Ident = eq.spawn2(npcId, …) / unique_spawn.
+ * @return array map of handle => npc_id
+ */
+function lua_spawn_handle_npc_map($text) {
+	$text = lua_mask_comments($text);
+	$locals = extract_lua_local_int_consts($text);
+	$map = array();
+	$re = '/\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:eq\.|quest::)(?:spawn2|unique_spawn)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*,/i';
+	if (!preg_match_all($re, $text, $matches, PREG_SET_ORDER)) {
+		return $map;
+	}
+	foreach ($matches as $m) {
+		$handle = $m[1];
+		$tok = $m[2];
+		if (ctype_digit($tok)) {
+			$npcId = (int)$tok;
+		} elseif (isset($locals[$tok])) {
+			$npcId = (int)$locals[$tok];
+		} else {
+			continue;
+		}
+		if ($npcId > 0) {
+			$map[$handle] = $npcId;
+		}
+	}
+	return $map;
+}
+
+/**
+ * File-wide handle:MoveTo / handle:CastToNPC():MoveTo → quest_move_to rows.
+ */
+function extract_handle_move_tos($text, $rel) {
+	$handles = lua_spawn_handle_npc_map($text);
+	if (count($handles) === 0) {
+		return array();
+	}
+	$text = lua_mask_comments($text);
+	$text = str_replace(array("\r\n", "\r"), "\n", $text);
+	$lines = explode("\n", $text);
+	$out = array();
+	$re = lua_handle_move_to_call_regex();
+	foreach ($lines as $i => $line) {
+		if (!preg_match_all($re, $line, $matches, PREG_SET_ORDER)) {
+			continue;
+		}
+		foreach ($matches as $m) {
+			$ident = $m[1];
+			if (strcasecmp($ident, 'self') === 0) {
+				continue; // e.self:MoveTo handled via callback walk
+			}
+			if (!isset($handles[$ident])) {
+				continue;
+			}
+			$out[] = array(
+				'npc_id' => (int)$handles[$ident],
+				'x' => (float)$m[2],
+				'y' => (float)$m[3],
+				'z' => (float)$m[4],
+				'heading' => (isset($m[5]) && $m[5] !== '') ? (float)$m[5] : 0.0,
+				'pause' => (isset($m[6]) && strtolower($m[6]) === 'true') ? 1 : 0,
+				'timer_name' => '',
+				'choose_group' => 0,
+				'script_file' => $rel,
+				'line_no' => $i + 1,
+			);
+		}
+	}
+	return $out;
 }
 
 /**
@@ -876,12 +983,14 @@ function timers_from_callback_body($bodyLines, $rel, $lineOffset, $npcId) {
 
 /**
  * Walk classic event_* and register_npc_event bodies for move_to + set_timer.
- * Events: timer, spawn, combat (where Ring-style pathing/depop live).
+ * Events: timer, spawn, combat, waypoint_arrive/depart (Ring-style pathing/depop).
+ * Also file-wide handle:CastToNPC():MoveTo via spawn2 assignments.
  * Classic bodies use $stemNpcId when non-null; otherwise only named bindings.
  *
  * @return array{move_tos: array, timers: array}
  */
 function extract_move_to_and_timers($text, $rel, $stemNpcId = null) {
+	$raw = $text;
 	$text = lua_mask_comments($text);
 	$text = str_replace(array("\r\n", "\r"), "\n", $text);
 	$lines = explode("\n", $text);
@@ -912,7 +1021,7 @@ function extract_move_to_and_timers($text, $rel, $stemNpcId = null) {
 	};
 
 	if ($stemNpcId !== null && (int)$stemNpcId > 0) {
-		foreach (array('event_timer', 'event_spawn', 'event_combat') as $fn) {
+		foreach (array('event_timer', 'event_spawn', 'event_combat', 'event_waypoint_arrive', 'event_waypoint_depart') as $fn) {
 			list($bodyLines, $start) = extract_named_event_body_lines($lines, $fn);
 			if (count($bodyLines) === 0) {
 				continue;
@@ -924,7 +1033,13 @@ function extract_move_to_and_timers($text, $rel, $stemNpcId = null) {
 
 	$bindings = extract_npc_event_bindings($text);
 	$callbackCache = array();
-	$wanted = array('timer' => true, 'spawn' => true, 'combat' => true);
+	$wanted = array(
+		'timer' => true,
+		'spawn' => true,
+		'combat' => true,
+		'waypoint_arrive' => true,
+		'waypoint_depart' => true,
+	);
 	foreach ($bindings as $b) {
 		if (!isset($wanted[$b['event']]) || $b['npc_id'] === null) {
 			continue;
@@ -959,6 +1074,9 @@ function extract_move_to_and_timers($text, $rel, $stemNpcId = null) {
 		$addTimers(timers_from_callback_body($bodyLines, $rel, $lineOffset, $npcId));
 	}
 
+	// Helpers like FirstMove(RArcher00:CastToNPC():MoveTo) — file-wide handle scan.
+	$addMoves(extract_handle_move_tos($raw, $rel));
+
 	return array('move_tos' => $moveTos, 'timers' => $timers);
 }
 
@@ -967,7 +1085,7 @@ function extract_move_to_and_timers($text, $rel, $stemNpcId = null) {
  */
 function extract_literal_spawns_from_lines($lines, $rel, $lineOffset, $locals = array()) {
 	$out = array();
-	$re = '/\b(?:eq\.|quest::)(spawn2|unique_spawn)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*,\s*[^,]+,\s*[^,]+,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)(?:\s*,\s*(-?\d+(?:\.\d+)?))?/i';
+	$re = '/\b(?:eq\.|quest::)(spawn2|unique_spawn)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*,\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*,\s*[^,]+\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)(?:\s*,\s*(-?\d+(?:\.\d+)?))?/i';
 	$n = count($lines);
 	for ($i = 0; $i < $n; $i++) {
 		if (!preg_match_all($re, $lines[$i], $matches, PREG_SET_ORDER)) {
@@ -985,12 +1103,23 @@ function extract_literal_spawns_from_lines($lines, $rel, $lineOffset, $locals = 
 			if ($npcId <= 0) {
 				continue;
 			}
+			$pathgrid = 0;
+			$gridTok = $m[3];
+			if (ctype_digit($gridTok)) {
+				$pathgrid = (int)$gridTok;
+			} elseif (isset($locals[$gridTok])) {
+				$pathgrid = (int)$locals[$gridTok];
+			}
+			if ($pathgrid < 0) {
+				$pathgrid = 0;
+			}
 			$out[] = array(
 				'npc_id' => $npcId,
-				'x' => (float)$m[3],
-				'y' => (float)$m[4],
-				'z' => (float)$m[5],
-				'heading' => (isset($m[6]) && $m[6] !== '') ? (float)$m[6] : 0.0,
+				'x' => (float)$m[4],
+				'y' => (float)$m[5],
+				'z' => (float)$m[6],
+				'heading' => (isset($m[7]) && $m[7] !== '') ? (float)$m[7] : 0.0,
+				'pathgrid' => $pathgrid,
 				'script_file' => $rel,
 				'line_no' => $i + 1 + $lineOffset,
 				'call_kind' => strtolower($m[1]),

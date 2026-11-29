@@ -191,7 +191,7 @@ if ($rows == 0 && count($encounters) === 0) {
 				|| count($encMap['roamBoxes']) > 0;
 			if ($encHasMap) {
 				print "<h5>Encounter map</h5>";
-				print "<p class='quest-note'>Scripted spawn points and escort paths when known; wave candidates without coords are omitted. Nearby NPCs (toggle) are other static DB spawns around these points.</p>";
+				print "<p class='quest-note'>Scripted spawn points plus MoveTo / pathgrid routes when known; wave candidates without coords are omitted. Nearby NPCs (toggle) are other static DB spawns around these points.</p>";
 				$enc_exclude = array();
 				foreach ($encMap['spawnPoints'] as $ept) {
 					if (!empty($ept['npc_id'])) {

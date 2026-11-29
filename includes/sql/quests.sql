@@ -116,6 +116,7 @@ CREATE TABLE IF NOT EXISTS `quest_spawn` (
   `call_kind` varchar(32) NOT NULL DEFAULT '',
   `source_npc_id` int(11) NOT NULL DEFAULT '0',
   `event_kind` varchar(32) NOT NULL DEFAULT '',
+  `pathgrid` int(11) NOT NULL DEFAULT '0',
   PRIMARY KEY (`id`),
   KEY `npc_zone` (`npc_id`,`zone_short`),
   KEY `zone_short` (`zone_short`),

@@ -1469,20 +1469,72 @@ if (!function_exists('fetch_npc_event_cosspawn_points')) {
 	}
 }
 
+if (!function_exists('fetch_npc_quest_spawn_pathgrids')) {
+	/**
+	 * Distinct pathgrid ids from quest_spawn for an NPC in a zone.
+	 * @return int[]
+	 */
+	function fetch_npc_quest_spawn_pathgrids($npc_id, $zone_short)
+	{
+		global $db, $tbquestspawn;
+
+		$npc_id = (int)$npc_id;
+		$zone_short = preg_replace('/[^a-zA-Z0-9_]/', '', (string)$zone_short);
+		if ($npc_id <= 0 || $zone_short === '' || empty($tbquestspawn)) {
+			return array();
+		}
+		$res = @mysqli_query($db, "SHOW TABLES LIKE '" . addslashes($tbquestspawn) . "'");
+		if (!$res || mysqli_num_rows($res) === 0) {
+			if ($res) {
+				mysqli_free_result($res);
+			}
+			return array();
+		}
+		mysqli_free_result($res);
+		$col = @mysqli_query($db, "SHOW COLUMNS FROM $tbquestspawn LIKE 'pathgrid'");
+		if (!$col || mysqli_num_rows($col) === 0) {
+			if ($col) {
+				mysqli_free_result($col);
+			}
+			return array();
+		}
+		mysqli_free_result($col);
+
+		$q = mysqli_query($db, "SELECT DISTINCT pathgrid FROM $tbquestspawn
+			WHERE npc_id=$npc_id AND zone_short='" . addslashes($zone_short) . "'
+			AND pathgrid > 0 LIMIT 64");
+		$ids = array();
+		while ($q && ($row = mysqli_fetch_assoc($q))) {
+			$ids[] = (int)$row['pathgrid'];
+		}
+		if ($q) {
+			mysqli_free_result($q);
+		}
+		return $ids;
+	}
+}
+
 if (!function_exists('fetch_npc_map_pathing')) {
 	/**
 	 * Paths + roam for an NPC map; optionally expand paths to all zone grids.
-	 * Merges spawn2 pathgrids with quest move_to polylines.
+	 * Merges spawn2 pathgrids, quest_spawn.pathgrid, and quest move_to polylines.
 	 * @return array{pathPoints: array, roamBoxes: array, allPaths: bool}
 	 */
 	function fetch_npc_map_pathing($npc_id, $zone_short, $all_zone_paths = false)
 	{
 		$roam = fetch_npc_map_roam_boxes($npc_id, $zone_short);
 		$scriptPaths = fetch_npc_quest_move_paths($npc_id, $zone_short);
+		$questGrids = fetch_grid_path_points(
+			map_zone_id_number($zone_short),
+			fetch_npc_quest_spawn_pathgrids($npc_id, $zone_short)
+		);
 		if ($all_zone_paths) {
 			$paths = fetch_zone_map_paths($zone_short);
 			foreach ($scriptPaths as $k => $pts) {
 				$paths[$k] = $pts;
+			}
+			foreach ($questGrids as $k => $pts) {
+				$paths['qgrid:' . $k] = $pts;
 			}
 			return array(
 				'pathPoints' => $paths,
@@ -1493,6 +1545,9 @@ if (!function_exists('fetch_npc_map_pathing')) {
 		$paths = fetch_npc_map_paths($npc_id, $zone_short);
 		foreach ($scriptPaths as $k => $pts) {
 			$paths[$k] = $pts;
+		}
+		foreach ($questGrids as $k => $pts) {
+			$paths['qgrid:' . $k] = $pts;
 		}
 		return array(
 			'pathPoints' => $paths,
@@ -1655,8 +1710,7 @@ if (!function_exists('fetch_encounter_map_data')) {
 
 		$points = array();
 		$seen = array();
-		$pathBags = array();
-		$pathRoles = array('escort' => true, 'town' => true, 'rooted' => true, 'partner' => true);
+		$pathNpcIds = array(); // npc_id => true — path-merge every plotted mover
 
 		foreach ($members as $nid => $role) {
 			$nid = (int)$nid;
@@ -1680,11 +1734,11 @@ if (!function_exists('fetch_encounter_map_data')) {
 					);
 					if ($pt) {
 						map_quest_points_push($points, $seen, $pt);
+						$pathNpcIds[$nid] = true;
 					}
 				}
-				if (isset($pathRoles[$role])) {
-					$pathBags[] = fetch_npc_map_pathing($nid, $zone_short, false);
-				}
+				// Escorts etc. still get pathing even with no spawn ring yet.
+				$pathNpcIds[$nid] = true;
 			}
 		}
 
@@ -1703,6 +1757,7 @@ if (!function_exists('fetch_encounter_map_data')) {
 			$pt = map_quest_spawn_point($nid, $er['x'], $er['y'], $er['z'], $zone_short, $kind, true);
 			if ($pt) {
 				map_quest_points_push($points, $seen, $pt);
+				$pathNpcIds[$nid] = true;
 			}
 		}
 		if ($edgeRes) {
@@ -1724,6 +1779,7 @@ if (!function_exists('fetch_encounter_map_data')) {
 				$pt = map_quest_spawn_point($nid, $sr['x'], $sr['y'], $sr['z'], $zone_short, $kind, true);
 				if ($pt) {
 					map_quest_points_push($points, $seen, $pt);
+					$pathNpcIds[$nid] = true;
 				}
 			}
 			if ($spRes) {
@@ -1731,6 +1787,10 @@ if (!function_exists('fetch_encounter_map_data')) {
 			}
 		}
 
+		$pathBags = array();
+		foreach (array_keys($pathNpcIds) as $nid) {
+			$pathBags[] = fetch_npc_map_pathing((int)$nid, $zone_short, false);
+		}
 		$merged = map_merge_pathing_bags($pathBags);
 		return array(
 			'spawnPoints' => $points,

@@ -509,6 +509,27 @@ assert_true(isset($depopMs[116020]) && $depopMs[116020] === 5000, 'Scarbrow depo
 assert_true(isset($depopMs[116021]) && $depopMs[116021] === 20000, 'oracle depop 20000ms');
 assert_true(isset($depopMs[116022]) && $depopMs[116022] === 20000, 'invader depop 20000ms');
 
+// Ring 8-style handle:CastToNPC():MoveTo + spawn2 pathgrid
+$ring8 = parse_lua_file($fixtures . '/ringeight_moveto.lua', 'encounters/ringeight_moveto.lua');
+$ring8ByNpc = array();
+foreach ($ring8['move_tos'] as $mt) {
+	$nid = (int)$mt['npc_id'];
+	if (!isset($ring8ByNpc[$nid])) {
+		$ring8ByNpc[$nid] = 0;
+	}
+	$ring8ByNpc[$nid]++;
+}
+assert_true(isset($ring8ByNpc[116042]) && $ring8ByNpc[116042] === 2, 'ring8 archer 2 handle MoveTo');
+assert_true(isset($ring8ByNpc[116043]) && $ring8ByNpc[116043] === 1, 'ring8 wolven 1 handle MoveTo');
+$ring8Spawns = extract_literal_quest_spawns(file_get_contents($fixtures . '/ringeight_moveto.lua'), 'encounters/ringeight_moveto.lua');
+$gridByNpc = array();
+foreach ($ring8Spawns as $sp) {
+	$gridByNpc[(int)$sp['npc_id']] = (int)$sp['pathgrid'];
+}
+assert_true(isset($gridByNpc[116029]) && $gridByNpc[116029] === 18, 'ring8 ambush commander pathgrid 18');
+assert_true(isset($gridByNpc[116030]) && $gridByNpc[116030] === 19, 'ring8 ambush basher pathgrid 19');
+assert_true(isset($gridByNpc[116042]) && $gridByNpc[116042] === 0, 'ring8 archer spawn pathgrid 0');
+
 fwrite(STDOUT, "\nLimitations (by design):\n");
 fwrite(STDOUT, "- Multiline check_turn_in / count_handed_item tables are not extracted.\n");
 fwrite(STDOUT, "- Variable item ids and ChooseRandom/math.random item rewards are not invented.\n");
@@ -521,6 +542,7 @@ fwrite(STDOUT, "- Encounter signal/timer/waypoint edges → quest_script_edge; w
 fwrite(STDOUT, "- Opaque phase/victory gates and math.random wave picks are not invented; potime prose overlays may remain.\n");
 fwrite(STDOUT, "- ipairs loop register_npc_event NPC ids without literal/const 3rd arg are unresolved.\n");
 fwrite(STDOUT, "- count_handed_item multi-id arrays are listed as Give items (OR vs AND approximate).\n");
-fwrite(STDOUT, "- Dynamic move_to args and non-literal set_timer durations are skipped; grid pathing unchanged.\n");
+fwrite(STDOUT, "- Dynamic move_to/MoveTo args and non-literal set_timer durations are skipped.\n");
+fwrite(STDOUT, "- Handle MoveTo requires Ident = eq.spawn2(npcId,…) in the same file; DB pathgrids from spawn2 2nd arg are stored on quest_spawn.pathgrid.\n");
 fwrite(STDOUT, "\n$pass passed, $fail failed\n");
 exit($fail > 0 ? 1 : 0);
