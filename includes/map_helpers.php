@@ -396,6 +396,111 @@ if (!function_exists('fetch_nearby_npc_spawns')) {
 	}
 }
 
+if (!function_exists('fetch_zone_npc_map_spawns')) {
+	/**
+	 * All spawn2 NPC points in a zone for map Nearby navigation (client filters by dist).
+	 * Includes agro/assist/faction meta; excludes given npc_types.ids (page focus stays red).
+	 *
+	 * @param string $zone_short
+	 * @param array  $exclude_npc_ids
+	 * @param int    $cap soft safety cap on points
+	 * @return array list of nearby-shaped points (no dist; kind=nearby)
+	 */
+	function fetch_zone_npc_map_spawns($zone_short, $exclude_npc_ids = array(), $cap = 4000)
+	{
+		global $db, $tbspawn2, $tbspawnentry, $tbnpctypes, $tbnpcfaction, $root_url, $HideInvisibleMen;
+
+		$zone_short = preg_replace('/[^a-zA-Z0-9_]/', '', (string)$zone_short);
+		$cap = (int)$cap;
+		if ($cap < 1) {
+			$cap = 4000;
+		}
+		if ($cap > 8000) {
+			$cap = 8000;
+		}
+		if ($zone_short === '') {
+			return array();
+		}
+
+		$exclude = array();
+		foreach ((array)$exclude_npc_ids as $eid) {
+			$eid = (int)$eid;
+			if ($eid > 0) {
+				$exclude[$eid] = true;
+			}
+		}
+
+		$filter = function_exists('gatefilter') ? gatefilter(array($tbspawnentry, $tbspawn2)) : '';
+		$invis = '';
+		if (!empty($HideInvisibleMen)) {
+			$invis = " AND $tbnpctypes.race!=127 AND $tbnpctypes.race!=240";
+		}
+		$nf = !empty($tbnpcfaction) ? $tbnpcfaction : 'npc_faction';
+		$query = "SELECT $tbnpctypes.id AS npc_id, $tbnpctypes.name AS npc_name,
+				$tbspawn2.x AS x, $tbspawn2.y AS y, $tbspawn2.z AS z,
+				$tbnpctypes.aggroradius AS aggroradius,
+				$tbnpctypes.assistradius AS assistradius,
+				$tbnpctypes.npc_faction_id AS npc_faction_id,
+				IFNULL($nf.primaryfaction, 0) AS primary_faction_id,
+				IFNULL($nf.ignore_primary_assist, 0) AS ignore_primary_assist
+			FROM $tbspawn2
+			JOIN $tbspawnentry ON $tbspawnentry.spawngroupID = $tbspawn2.spawngroupID
+			JOIN $tbnpctypes ON $tbnpctypes.id = $tbspawnentry.npcID
+			LEFT JOIN $nf ON $nf.id = $tbnpctypes.npc_faction_id
+			WHERE $tbspawn2.zone = '" . addslashes($zone_short) . "'
+			$invis
+			$filter
+			LIMIT " . (int)$cap;
+		$result = mysqli_query($db, $query);
+		if (!$result) {
+			return array();
+		}
+
+		$out = array();
+		$seen = array();
+		while ($row = mysqli_fetch_assoc($result)) {
+			$nid = (int)$row['npc_id'];
+			if ($nid <= 0 || isset($exclude[$nid])) {
+				continue;
+			}
+			$px = (float)$row['x'];
+			$py = (float)$row['y'];
+			$pz = (float)$row['z'];
+			$key = $nid . '|' . $px . '|' . $py . '|' . $pz;
+			if (isset($seen[$key])) {
+				continue;
+			}
+			$seen[$key] = true;
+			$label = $row['npc_name'];
+			if (function_exists('ReadableNpcName')) {
+				$label = ReadableNpcName($row['npc_name']);
+			} else {
+				$label = str_replace('_', ' ', (string)$row['npc_name']);
+			}
+			list($aggro, $assist) = map_effective_aggro_assist($row['aggroradius'], $row['assistradius']);
+			$out[] = array(
+				'x' => $px,
+				'y' => $py,
+				'z' => $pz,
+				'label' => $label,
+				'npc_id' => $nid,
+				'url' => $root_url . 'npc.php?id=' . $nid,
+				'kind' => 'nearby',
+				'aggroradius' => $aggro,
+				'assistradius' => $assist,
+				'npc_faction_id' => (int)$row['npc_faction_id'],
+				'primary_faction_id' => (int)$row['primary_faction_id'],
+				'ignore_primary_assist' => (int)$row['ignore_primary_assist'],
+			);
+			if (count($out) >= $cap) {
+				break;
+			}
+		}
+		mysqli_free_result($result);
+		return $out;
+	}
+}
+
 if (!function_exists('render_interactive_map')) {
 	/**
 	 * Emit map controls + Konva container + boot config.
@@ -738,6 +843,15 @@ if (!function_exists('map_enrich_focus_points')) {
 		$npc_id = (int)$npc_id;
 		$url = $npc_id > 0 ? map_npc_page_url($npc_id, $zone_short, $prefer_quest) : '';
 		$meta = $npc_id > 0 ? map_npc_combat_meta($npc_id) : array();
+		$label = '';
+		if ($npc_id > 0) {
+			$name = GetFieldByQuery('name', 'SELECT name FROM npc_types WHERE id=' . $npc_id);
+			if ($name) {
+				$label = function_exists('ReadableNpcName') ? ReadableNpcName($name) : str_replace('_', ' ', $name);
+			} else {
+				$label = 'NPC ' . $npc_id;
+			}
+		}
 		$out = array();
 		foreach ((array)$points as $pt) {
 			if (!is_array($pt)) {
@@ -746,6 +860,9 @@ if (!function_exists('map_enrich_focus_points')) {
 			$pt['npc_id'] = $npc_id;
 			if ($url !== '') {
 				$pt['url'] = $url;
+			}
+			if ($label !== '' && empty($pt['label'])) {
+				$pt['label'] = $label;
 			}
 			if (empty($pt['kind'])) {
 				$pt['kind'] = 'focus';
@@ -761,7 +878,7 @@ if (!function_exists('map_enrich_focus_points')) {
 
 if (!function_exists('map_with_nearby_options')) {
 	/**
-	 * Merge nearby_points (fetched at max slider range) into render_interactive_map $options.
+	 * Merge zone-wide nearby_points into render_interactive_map $options (client filters by dist).
 	 */
 	function map_with_nearby_options($zone_short, $anchor_points, $options = array(), $exclude_npc_ids = array())
 	{
@@ -780,10 +897,11 @@ if (!function_exists('map_with_nearby_options')) {
 			}
 		}
 		$exclude = array_values(array_unique($exclude));
-		$nearby = fetch_nearby_npc_spawns($zone_short, $anchor_points, 500, $exclude, 200);
+		$nearby = fetch_zone_npc_map_spawns($zone_short, $exclude, 4000);
 		$options['nearby_points'] = $nearby;
 		$options['nearby_min_range'] = 0;
-		$options['nearby_max_range'] = 500;
+		// Large max so a maxed slider can reveal the full zone pool from page anchors.
+		$options['nearby_max_range'] = 5000;
 		$options['nearby_default_range'] = isset($SpawngroupAroundRange)
 			? (int)$SpawngroupAroundRange : 100;
 		$options['zone_short'] = preg_replace('/[^a-zA-Z0-9_]/', '', (string)$zone_short);
@@ -817,7 +935,7 @@ if (!function_exists('build_npc_map_focus_payload')) {
 		}
 
 		$pathing = fetch_npc_map_pathing($npc_id, $zone_short, $all_zone_paths);
-		$nearby = fetch_nearby_npc_spawns($zone_short, $points, 500, array($npc_id), 200);
+		$nearby = fetch_zone_npc_map_spawns($zone_short, array($npc_id), 4000);
 
 		$label = '';
 		$name = GetFieldByQuery('name', 'SELECT name FROM npc_types WHERE id=' . $npc_id);

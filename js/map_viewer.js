@@ -292,7 +292,7 @@
     if (!isFinite(this.nearbyMinRange) || this.nearbyMinRange < 0) this.nearbyMinRange = 0;
     this.nearbyMaxRange = Number(this.opts.nearbyMaxRange);
     if (!isFinite(this.nearbyMaxRange) || this.nearbyMaxRange < this.nearbyMinRange) {
-      this.nearbyMaxRange = 500;
+      this.nearbyMaxRange = 5000;
     }
     this.nearbyRange = Number(this.opts.nearbyDefaultRange);
     if (!isFinite(this.nearbyRange)) this.nearbyRange = 100;
@@ -1063,13 +1063,21 @@
       return;
     }
 
-    var anchor = this._focusAnchorPoint();
+    var anchors = this.spawnPoints || [];
     var range = this.nearbyRange;
+    var showAll = range >= this.nearbyMaxRange;
     var filtered = [];
     for (var i = 0; i < this.nearbyPointsAll.length; i++) {
       var npt = this.nearbyPointsAll[i];
-      var d = anchor ? xyDist(anchor, npt) : (npt.dist != null ? npt.dist : Infinity);
-      if (d <= range) {
+      var d = Infinity;
+      for (var a = 0; a < anchors.length; a++) {
+        var ad = xyDist(anchors[a], npt);
+        if (ad < d) d = ad;
+      }
+      if (!(d < Infinity) && npt.dist != null && isFinite(npt.dist)) {
+        d = npt.dist;
+      }
+      if (showAll || d <= range) {
         filtered.push({
           x: npt.x,
           y: npt.y,
