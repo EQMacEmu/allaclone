@@ -133,8 +133,13 @@
   }
 
   function isAssistLinked(a, b) {
-    if (!a || !b || !a.npc_id || !b.npc_id || a.npc_id === b.npc_id) return false;
-    if (!assistFactionCompatible(a, b)) return false;
+    if (!a || !b || !a.npc_id || !b.npc_id) return false;
+    // Same npc_types.id at different spawn points can still social within assist range.
+    if (a.npc_id === b.npc_id) {
+      if (a.x === b.x && a.y === b.y && a.z === b.z) return false;
+    } else if (!assistFactionCompatible(a, b)) {
+      return false;
+    }
     var ra = Number(a.assistradius) || 0;
     var rb = Number(b.assistradius) || 0;
     var thresh = Math.max(ra, rb);
@@ -303,6 +308,7 @@
     this.nearbySelected = -1;
     this._nearbyToggleBtn = null;
     this._nearbyHoverTip = null;
+    this._spawnHoverTip = null;
     this.agroCirclesEnabled = false;
     this.agroLayer = null;
     this.selectedPt = null;
@@ -914,6 +920,7 @@
       }
     }
     this._syncFocusLabelUi();
+    this._drawSpawns();
     this._drawNearby();
     this._drawAgroCircles();
     this._applyZFade();
@@ -1506,8 +1513,6 @@
     for (var r = 0; r < this.spawnRings.length; r++) {
       var ring = this.spawnRings[r];
       var pt = this.spawnPoints[r];
-      var focused = (r === this.focusSpawnIndex);
-      var isCos = pt && pt.kind === 'cosspawn';
       var onLevel = true;
       if (enabled && hasFiniteZ(pt.z)) {
         if (floor && this.focusLevelId != null) {
@@ -1517,26 +1522,10 @@
         }
       }
       ring.opacity(enabled && !onLevel ? SPAWN_OFFLEVEL_OPACITY : 1);
-      ring.strokeWidth(focused ? 5 : 3);
-      if (isCos) {
-        ring.stroke(focused ? '#8a4000' : '#c06000');
-      } else {
-        ring.stroke(focused ? '#c00000' : 'red');
-      }
-    }
-    for (var t = 0; t < this.spawnLabelNodes.length; t++) {
-      var lab = this.spawnLabelNodes[t];
-      var idx = lab.getAttr('spawnIndex');
-      var spt = this.spawnPoints[idx];
-      var labOn = true;
-      if (enabled && spt && hasFiniteZ(spt.z)) {
-        if (floor && this.focusLevelId != null) {
-          labOn = this._spawnOnSelectedFloor(spt, floor);
-        } else {
-          labOn = Math.abs(spt.z - focusZ) <= Z_HEIGHT_SCALE;
-        }
-      }
-      lab.opacity(enabled && !labOn ? SPAWN_OFFLEVEL_OPACITY : 1);
+      var style = this._spawnRingStyle(pt, r);
+      ring.stroke(style.stroke);
+      ring.fill(style.fill);
+      ring.strokeWidth(style.strokeWidth);
     }
 
     for (var nr = 0; nr < this.nearbyRings.length; nr++) {
@@ -1629,22 +1618,84 @@
     }
   };
 
+  AllacloneMap.prototype._clearSpawnHoverTip = function () {
+    if (this._spawnHoverTip) {
+      this._spawnHoverTip.destroy();
+      this._spawnHoverTip = null;
+    }
+  };
+
+  AllacloneMap.prototype._showSpawnHoverTip = function (pt) {
+    if (!this.spawnLayer || !pt) return;
+    this._clearSpawnHoverTip();
+    var name = pt.label || (pt.npc_id ? ('NPC ' + pt.npc_id) : 'Spawn');
+    var tip = new Konva.Text({
+      x: pt.x + 18,
+      y: pt.y - 22,
+      text: name,
+      fontSize: 13,
+      fontStyle: 'bold',
+      fill: '#6b0000',
+      listening: false
+    });
+    var inv = 1;
+    if (this.stage) {
+      var s = this.stage.scaleX();
+      if (s && isFinite(s) && s > 0) inv = 1 / s;
+    }
+    tip.scale({ x: inv, y: inv });
+    this.spawnLayer.add(tip);
+    tip.moveToTop();
+    this._spawnHoverTip = tip;
+    if (this.stage) this.stage.batchDraw();
+  };
+
+  AllacloneMap.prototype._spawnRingStyle = function (pt, index) {
+    var sel = this.selectedPt;
+    var selected = !!(sel && pt === sel);
+    if (!selected && sel && pt && sel.npc_id && pt.npc_id === sel.npc_id
+        && xyDist(pt, sel) < 0.5) {
+      selected = true;
+    }
+    var linked = !selected && sel && isAssistLinked(sel, pt);
+    var isCos = pt.kind === 'cosspawn';
+    if (selected) {
+      return { fill: '#ffe08a', stroke: '#c00000', strokeWidth: 5, linked: false, selected: true };
+    }
+    if (linked) {
+      return { fill: '#f0c060', stroke: '#a06000', strokeWidth: 4, linked: true, selected: false };
+    }
+    return {
+      fill: isCos ? '#ffd080' : 'yellow',
+      stroke: isCos ? '#c06000' : 'red',
+      strokeWidth: 3,
+      linked: false,
+      selected: false
+    };
+  };
+
   AllacloneMap.prototype._drawSpawns = function () {
     this.spawnLayer.destroyChildren();
     this.spawnRings = [];
     this.spawnLabelNodes = [];
+    this._spawnHoverTip = null;
     var self = this;
+    var wasAnim = this.spawnAnim && this.spawnAnim.isRunning && this.spawnAnim.isRunning();
+    if (this.spawnAnim) {
+      this.spawnAnim.stop();
+      this.spawnAnim = null;
+    }
     for (var i = 0; i < this.spawnPoints.length; i++) {
       var pt = this.spawnPoints[i];
-      var isCos = pt.kind === 'cosspawn';
+      var style = this._spawnRingStyle(pt, i);
       var ring = new Konva.Ring({
         x: pt.x,
         y: pt.y,
         innerRadius: 8,
         outerRadius: 18,
-        fill: isCos ? '#ffd080' : 'yellow',
-        stroke: isCos ? '#c06000' : 'red',
-        strokeWidth: 3
+        fill: style.fill,
+        stroke: style.stroke,
+        strokeWidth: style.strokeWidth
       });
       ring.setAttr('spawnIndex', i);
       ring.on('click tap', function (evt) {
@@ -1652,30 +1703,23 @@
       });
       ring.on('mouseenter', function () {
         self.container.style.cursor = 'pointer';
+        var idx = this.getAttr('spawnIndex');
+        self._showSpawnHoverTip(self.spawnPoints[idx]);
       });
       ring.on('mouseleave', function () {
         self.container.style.cursor = 'grab';
+        self._clearSpawnHoverTip();
+        if (self.stage) self.stage.batchDraw();
       });
       this.spawnLayer.add(ring);
       this.spawnRings.push(ring);
-      if (pt.label) {
-        var label = new Konva.Text({
-          x: pt.x + 20,
-          y: pt.y - 8,
-          text: pt.label,
-          fontSize: 14,
-          fill: pt.kind === 'cosspawn' ? '#6b2a00' : '#b00000'
-        });
-        label.setAttr('spawnIndex', i);
-        this.spawnLayer.add(label);
-        this.spawnLabelNodes.push(label);
-      }
     }
     this._syncSpawnScreenScale(1);
     this.spawnAnim = new Konva.Animation(function (frame) {
       var pulse = Math.sin((frame.time * 2 * Math.PI) / 4000) * 0.35 + 1;
       self._syncSpawnScreenScale(pulse);
     }, this.spawnLayer);
+    if (wasAnim) this.spawnAnim.start();
   };
 
   AllacloneMap.prototype._setSpawnAnim = function (on) {
