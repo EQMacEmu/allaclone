@@ -3992,23 +3992,8 @@ table#resists-table th,
 .map-controls .map-nearby-focus-inline a {
   flex-shrink: 0;
 }
-.map-controls .map-nearby-nav-inline {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-.map-controls .map-nearby-nav-inline button {
-  min-width: 1.6rem;
-  padding: 2px 6px;
-  border: 1px solid #888;
-  background: #fff;
-  cursor: pointer;
-  font-size: 13px;
-}
-.map-controls [data-map-control="nearby-status"] {
-  font-variant-numeric: tabular-nums;
-  min-width: 3.5rem;
-  text-align: center;
+.map-controls .map-agro-circles {
+  white-space: nowrap;
 }
 .map-controls .map-z-fade [data-map-control="z-fade-value"] {
   min-width: 2.5rem;

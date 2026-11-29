@@ -100,6 +100,15 @@
     if (spawn.dist != null && isFinite(Number(spawn.dist))) {
       out.dist = Number(spawn.dist);
     }
+    var keys = ['aggroradius', 'assistradius', 'npc_faction_id', 'primary_faction_id', 'ignore_primary_assist'];
+    for (var i = 0; i < keys.length; i++) {
+      var k = keys[i];
+      if (spawn[k] != null && isFinite(Number(spawn[k]))) {
+        out[k] = Number(spawn[k]);
+      }
+    }
+    if (out.aggroradius == null || !(out.aggroradius > 0)) out.aggroradius = 70;
+    if (out.assistradius == null || !(out.assistradius > 0)) out.assistradius = out.aggroradius;
     return out;
   }
 
@@ -108,6 +117,29 @@
     var dx = a.x - b.x;
     var dy = a.y - b.y;
     return Math.sqrt(dx * dx + dy * dy);
+  }
+
+  /** Zeal/Server offline assist faction gate (no amiably cross-faction). */
+  function assistFactionCompatible(a, b) {
+    if (!a || !b) return false;
+    var af = Number(a.npc_faction_id) || 0;
+    var bf = Number(b.npc_faction_id) || 0;
+    if (af > 0 && af === bf) return true;
+    var ap = Number(a.primary_faction_id) || 0;
+    var bp = Number(b.primary_faction_id) || 0;
+    if (ap <= 0 || ap !== bp) return false;
+    return (Number(a.ignore_primary_assist) || 0) === 0
+      && (Number(b.ignore_primary_assist) || 0) === 0;
+  }
+
+  function isAssistLinked(a, b) {
+    if (!a || !b || !a.npc_id || !b.npc_id || a.npc_id === b.npc_id) return false;
+    if (!assistFactionCompatible(a, b)) return false;
+    var ra = Number(a.assistradius) || 0;
+    var rb = Number(b.assistradius) || 0;
+    var thresh = Math.max(ra, rb);
+    if (!(thresh > 0)) return false;
+    return xyDist(a, b) <= thresh;
   }
 
   function emptyBounds() {
@@ -271,11 +303,15 @@
     this.nearbySelected = -1;
     this._nearbyToggleBtn = null;
     this._nearbyHoverTip = null;
+    this.agroCirclesEnabled = false;
+    this.agroLayer = null;
+    this.selectedPt = null;
     this.zoneShort = this.opts.zoneShort || '';
     this.mapFocusUrl = this.opts.mapFocusUrl || '';
     this.activeNpcId = Number(this.opts.focusNpcId) || 0;
     this.focusLabel = '';
     this.focusUrl = '';
+    this.pageNpcId = Number(this.opts.focusNpcId) || 0;
     this.pushStateNpc = !!this.opts.pushStateNpc;
     this.preferQuestFocus = !!this.opts.preferQuestFocus;
     this.allPathsActive = !!this.opts.allPathsActive;
@@ -318,6 +354,7 @@
       if (pt.npc_id === this.activeNpcId) {
         if (pt.url) this.focusUrl = pt.url;
         if (pt.label) this.focusLabel = pt.label;
+        this.selectedPt = pt;
         break;
       }
       if (!this.focusUrl && pt.url) this.focusUrl = pt.url;
@@ -325,6 +362,12 @@
     }
     if (!this.focusLabel && this.activeNpcId) {
       this.focusLabel = 'NPC ' + this.activeNpcId;
+    }
+    if (!this.selectedPt && this.spawnPoints.length > 0) {
+      this.selectedPt = this.spawnPoints[0];
+      if (this.selectedPt.npc_id) this.activeNpcId = this.selectedPt.npc_id;
+      if (this.selectedPt.label) this.focusLabel = this.selectedPt.label;
+      if (this.selectedPt.url) this.focusUrl = this.selectedPt.url;
     }
   };
 
@@ -383,10 +426,12 @@
     this.gridLayer = new Konva.Layer({ name: 'grid', listening: false });
     this.pathLayer = new Konva.Layer({ name: 'paths', listening: false });
     this.nearbyLayer = new Konva.Layer({ name: 'nearby', visible: false });
+    this.agroLayer = new Konva.Layer({ name: 'agro', visible: false, listening: false });
     this.spawnLayer = new Konva.Layer({ name: 'spawns' });
     this.stage.add(this.gridLayer);
     this.stage.add(this.pathLayer);
     this.stage.add(this.nearbyLayer);
+    this.stage.add(this.agroLayer);
     this.stage.add(this.spawnLayer);
 
     this._coordEl = document.createElement('div');
@@ -610,13 +655,14 @@
         if (self.nearbyEnabled) self._refreshNearby();
       });
     }
-    var nPrev = root.querySelector('[data-map-control="nearby-prev"]');
-    var nNext = root.querySelector('[data-map-control="nearby-next"]');
-    if (nPrev) {
-      nPrev.addEventListener('click', function () { self._stepNearby(-1); });
-    }
-    if (nNext) {
-      nNext.addEventListener('click', function () { self._stepNearby(1); });
+    var agroToggle = root.querySelector('[data-map-control="agro-circles"]');
+    if (agroToggle) {
+      this.agroCirclesEnabled = !!agroToggle.checked;
+      agroToggle.addEventListener('change', function () {
+        self.agroCirclesEnabled = !!agroToggle.checked;
+        self._drawAgroCircles();
+        if (self.stage) self.stage.batchDraw();
+      });
     }
 
     var fileToggles = root.querySelectorAll('[data-map-layer]');
@@ -807,7 +853,7 @@
     var root = this._controlsRoot();
     if (!root) return;
     var nodes = root.querySelectorAll(
-      '.map-nearby-range, .map-nearby-focus-inline, .map-nearby-nav-inline'
+      '.map-nearby-range, .map-nearby-focus-inline, .map-agro-circles'
     );
     for (var i = 0; i < nodes.length; i++) {
       if (on) nodes[i].removeAttribute('hidden');
@@ -850,12 +896,28 @@
       window.open(pt.url, '_blank');
       return;
     }
-    // Cosspawn / labeled multi-NPC rings: adopt focus in-page when possible.
-    if (pt.kind === 'cosspawn' && pt.npc_id && this.mapFocusUrl) {
-      this._adoptFocusNpc(pt.npc_id, pt);
-      return;
-    }
+    this._setSelectedPoint(pt);
     this._setFocusFromSpawn(index);
+  };
+
+  AllacloneMap.prototype._setSelectedPoint = function (pt) {
+    if (!pt) return;
+    this.selectedPt = pt;
+    if (pt.npc_id) this.activeNpcId = pt.npc_id;
+    this.focusLabel = pt.label || (pt.npc_id ? ('NPC ' + pt.npc_id) : '—');
+    this.focusUrl = pt.url || '';
+    this.nearbySelected = -1;
+    for (var i = 0; i < this.nearbyFiltered.length; i++) {
+      if (pt.npc_id && this.nearbyFiltered[i].npc_id === pt.npc_id) {
+        this.nearbySelected = i;
+        break;
+      }
+    }
+    this._syncFocusLabelUi();
+    this._drawNearby();
+    this._drawAgroCircles();
+    this._applyZFade();
+    if (this.stage) this.stage.batchDraw();
   };
 
   AllacloneMap.prototype._controlsRoot = function () {
@@ -995,6 +1057,7 @@
       }
       this.nearbyRings = [];
       this.nearbyLabelNodes = [];
+      this._drawAgroCircles();
       this._syncNearbyList();
       if (this.stage) this.stage.batchDraw();
       return;
@@ -1015,7 +1078,12 @@
           npc_id: npt.npc_id,
           url: npt.url,
           kind: npt.kind || 'nearby',
-          dist: d
+          dist: d,
+          aggroradius: npt.aggroradius,
+          assistradius: npt.assistradius,
+          npc_faction_id: npt.npc_faction_id,
+          primary_faction_id: npt.primary_faction_id,
+          ignore_primary_assist: npt.ignore_primary_assist
         });
       }
     }
@@ -1024,10 +1092,18 @@
       return a.dist - b.dist;
     });
     this.nearbyFiltered = filtered;
-    if (this.nearbySelected >= filtered.length) this.nearbySelected = filtered.length - 1;
-    if (this.nearbySelected < 0 && filtered.length > 0) this.nearbySelected = 0;
+    this.nearbySelected = -1;
+    if (this.selectedPt && this.selectedPt.npc_id) {
+      for (var s = 0; s < filtered.length; s++) {
+        if (filtered[s].npc_id === this.selectedPt.npc_id) {
+          this.nearbySelected = s;
+          break;
+        }
+      }
+    }
 
     this._drawNearby();
+    this._drawAgroCircles();
     this._syncNearbyList();
     this._applyZFade();
     if (this.stage) this.stage.batchDraw();
@@ -1044,11 +1120,14 @@
     if (!this.nearbyLayer || !pt) return;
     this._clearNearbyHoverTip();
     var name = pt.label || (pt.npc_id ? ('NPC ' + pt.npc_id) : 'Nearby');
-    var distTxt = (pt.dist != null && isFinite(pt.dist)) ? (' (' + Math.round(pt.dist) + ')') : '';
+    var parts = [name];
+    if (pt.dist != null && isFinite(pt.dist)) parts.push('dist ' + Math.round(pt.dist));
+    if (pt.aggroradius != null) parts.push('agro ' + Math.round(pt.aggroradius));
+    if (pt.assistradius != null) parts.push('assist ' + Math.round(pt.assistradius));
     var tip = new Konva.Text({
       x: pt.x + 18,
       y: pt.y - 22,
-      text: name + distTxt,
+      text: parts.join(' · '),
       fontSize: 13,
       fontStyle: 'bold',
       fill: '#04384f',
@@ -1067,6 +1146,44 @@
     if (this.stage) this.stage.batchDraw();
   };
 
+  AllacloneMap.prototype._drawAgroCircles = function () {
+    if (!this.agroLayer) return;
+    this.agroLayer.destroyChildren();
+    if (!this.agroCirclesEnabled || !this.nearbyEnabled || !this.selectedPt) {
+      this.agroLayer.visible(false);
+      return;
+    }
+    var pt = this.selectedPt;
+    var aggro = Number(pt.aggroradius) || 70;
+    var assist = Number(pt.assistradius) || aggro;
+    if (assist > 0) {
+      this.agroLayer.add(new Konva.Circle({
+        x: pt.x,
+        y: pt.y,
+        radius: assist,
+        stroke: 'rgba(200, 180, 40, 0.95)',
+        strokeWidth: 2,
+        fill: 'rgba(220, 200, 60, 0.08)',
+        listening: false
+      }));
+    }
+    if (aggro > 0) {
+      this.agroLayer.add(new Konva.Circle({
+        x: pt.x,
+        y: pt.y,
+        radius: aggro,
+        stroke: 'rgba(200, 50, 50, 0.95)',
+        strokeWidth: 2,
+        fill: 'rgba(220, 60, 60, 0.10)',
+        listening: false
+      }));
+    }
+    this.agroLayer.visible(true);
+    this.agroLayer.moveToTop();
+    if (this.nearbyLayer) this.nearbyLayer.moveToTop();
+    if (this.spawnLayer) this.spawnLayer.moveToTop();
+  };
+
   AllacloneMap.prototype._drawNearby = function () {
     if (!this.nearbyLayer) return;
     this._nearbyHoverTip = null;
@@ -1074,17 +1191,22 @@
     this.nearbyRings = [];
     this.nearbyLabelNodes = [];
     var self = this;
+    var sel = this.selectedPt;
     for (var i = 0; i < this.nearbyFiltered.length; i++) {
       var pt = this.nearbyFiltered[i];
-      var selected = (i === this.nearbySelected);
+      var selected = (sel && pt.npc_id && sel.npc_id === pt.npc_id)
+        || (i === this.nearbySelected);
+      var linked = !selected && sel && isAssistLinked(sel, pt);
+      var fill = selected ? '#7ec8e3' : (linked ? '#f0c060' : '#a8d8e8');
+      var stroke = selected ? '#005f8a' : (linked ? '#a06000' : '#2a7a9b');
       var ring = new Konva.Ring({
         x: pt.x,
         y: pt.y,
         innerRadius: 6,
         outerRadius: 14,
-        fill: selected ? '#7ec8e3' : '#a8d8e8',
-        stroke: selected ? '#005f8a' : '#2a7a9b',
-        strokeWidth: selected ? 4 : 2
+        fill: fill,
+        stroke: stroke,
+        strokeWidth: selected ? 4 : (linked ? 3 : 2)
       });
       ring.setAttr('nearbyIndex', i);
       ring.on('click tap', function (evt) {
@@ -1106,6 +1228,7 @@
     }
     this.nearbyLayer.visible(true);
     this.nearbyLayer.moveToTop();
+    if (this.agroLayer && this.agroLayer.visible()) this.agroLayer.moveToTop();
     if (this.spawnLayer) this.spawnLayer.moveToTop();
     this._syncSpawnScreenScale(1);
   };
@@ -1113,13 +1236,8 @@
   AllacloneMap.prototype._syncNearbyList = function () {
     var root = this._controlsRoot();
     if (!root) return;
-    var status = root.querySelector('[data-map-control="nearby-status"]');
     var countEl = root.querySelector('[data-map-control="nearby-range-count"]');
     var n = this.nearbyFiltered.length;
-    var cur = (n > 0 && this.nearbySelected >= 0) ? (this.nearbySelected + 1) : 0;
-    if (status) {
-      status.textContent = cur + ' / ' + n;
-    }
     if (countEl) {
       countEl.textContent = this.nearbyEnabled ? ('· ' + n) : '';
     }
@@ -1127,29 +1245,13 @@
 
   AllacloneMap.prototype._selectNearby = function (index, navigate) {
     if (index < 0 || index >= this.nearbyFiltered.length) return;
-    this.nearbySelected = index;
     var pt = this.nearbyFiltered[index];
-    this._drawNearby();
-    this._syncNearbyList();
     if (navigate && pt.url) {
       this._openSpawnUrl(pt);
       return;
     }
-    if (pt.npc_id && this.mapFocusUrl) {
-      this._adoptFocusNpc(pt.npc_id, pt);
-      return;
-    }
+    this._setSelectedPoint(pt);
     this._focusZFromPoint(pt);
-    this._applyZFade();
-  };
-
-  AllacloneMap.prototype._stepNearby = function (delta) {
-    if (!this.nearbyEnabled || this.nearbyFiltered.length === 0) return;
-    if (this.adoptInFlight) return;
-    var n = this.nearbyFiltered.length;
-    var cur = this.nearbySelected < 0 ? 0 : this.nearbySelected;
-    var next = (cur + delta + n) % n;
-    this._selectNearby(next, false);
   };
 
   AllacloneMap.prototype._rebuildFloorControls = function () {
@@ -1221,6 +1323,7 @@
       self.gridLayer.moveToBottom();
       self.pathLayer.moveToTop();
       if (self.nearbyLayer) self.nearbyLayer.moveToTop();
+      if (self.agroLayer) self.agroLayer.moveToTop();
       self.spawnLayer.moveToTop();
       self._drawGrid();
       self._drawPaths();
@@ -1230,6 +1333,7 @@
       }
       self._drawSpawns();
       self._refreshNearby();
+      self._drawAgroCircles();
       self._initFloorFocus();
       self._applyZFade();
       self._fitView();

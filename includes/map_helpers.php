@@ -83,7 +83,8 @@ if (!function_exists('map_world_to_canvas')) {
 if (!function_exists('map_sanitize_spawn_point')) {
 	/**
 	 * Normalize a spawn/nearby point for JSON config (spawn2 /loc axes).
-	 * Optional: label, npc_id, url, kind (focus|nearby|cosspawn), dist.
+	 * Optional: label, npc_id, url, kind (focus|nearby|cosspawn), dist,
+	 * aggroradius, assistradius, npc_faction_id, primary_faction_id, ignore_primary_assist.
 	 */
 	function map_sanitize_spawn_point($pt)
 	{
@@ -115,7 +116,78 @@ if (!function_exists('map_sanitize_spawn_point')) {
 		if (isset($pt['dist']) && is_numeric($pt['dist'])) {
 			$entry['dist'] = (float)$pt['dist'];
 		}
+		foreach (array('aggroradius', 'assistradius', 'npc_faction_id', 'primary_faction_id', 'ignore_primary_assist') as $k) {
+			if (isset($pt[$k]) && is_numeric($pt[$k])) {
+				$entry[$k] = (int)$pt[$k];
+			}
+		}
 		return $entry;
+	}
+}
+
+if (!function_exists('map_effective_aggro_assist')) {
+	/**
+	 * Server defaults: aggro<=0 → 70; assist<=0 → effective aggro.
+	 *
+	 * @return array{0:int,1:int} aggro, assist
+	 */
+	function map_effective_aggro_assist($aggro, $assist)
+	{
+		$aggro = (int)$aggro;
+		$assist = (int)$assist;
+		if ($aggro <= 0) {
+			$aggro = 70;
+		}
+		if ($assist <= 0) {
+			$assist = $aggro;
+		}
+		return array($aggro, $assist);
+	}
+}
+
+if (!function_exists('map_npc_combat_meta')) {
+	/**
+	 * Load agro/assist + faction fields for one npc_types.id.
+	 *
+	 * @return array{aggroradius:int,assistradius:int,npc_faction_id:int,primary_faction_id:int,ignore_primary_assist:int}
+	 */
+	function map_npc_combat_meta($npc_id)
+	{
+		global $db, $tbnpctypes, $tbnpcfaction;
+
+		$npc_id = (int)$npc_id;
+		$empty = array(
+			'aggroradius' => 70,
+			'assistradius' => 70,
+			'npc_faction_id' => 0,
+			'primary_faction_id' => 0,
+			'ignore_primary_assist' => 0,
+		);
+		if ($npc_id <= 0 || empty($db) || empty($tbnpctypes)) {
+			return $empty;
+		}
+		$nf = !empty($tbnpcfaction) ? $tbnpcfaction : 'npc_faction';
+		$q = mysqli_query($db, "SELECT n.aggroradius, n.assistradius, n.npc_faction_id,
+				IFNULL(nf.primaryfaction, 0) AS primary_faction_id,
+				IFNULL(nf.ignore_primary_assist, 0) AS ignore_primary_assist
+			FROM $tbnpctypes n
+			LEFT JOIN $nf nf ON nf.id = n.npc_faction_id
+			WHERE n.id=$npc_id LIMIT 1");
+		if (!$q || !($row = mysqli_fetch_assoc($q))) {
+			if ($q) {
+				mysqli_free_result($q);
+			}
+			return $empty;
+		}
+		mysqli_free_result($q);
+		list($aggro, $assist) = map_effective_aggro_assist($row['aggroradius'], $row['assistradius']);
+		return array(
+			'aggroradius' => $aggro,
+			'assistradius' => $assist,
+			'npc_faction_id' => (int)$row['npc_faction_id'],
+			'primary_faction_id' => (int)$row['primary_faction_id'],
+			'ignore_primary_assist' => (int)$row['ignore_primary_assist'],
+		);
 	}
 }
 
@@ -166,12 +238,12 @@ if (!function_exists('fetch_nearby_npc_spawns')) {
 	 */
 	function fetch_nearby_npc_spawns($zone_short, $anchors, $max_range = 500, $exclude_npc_ids = array(), $cap = 200)
 	{
-		global $db, $tbspawn2, $tbspawnentry, $tbnpctypes, $root_url, $HideInvisibleMen;
+		global $db, $tbspawn2, $tbspawnentry, $tbnpctypes, $tbnpcfaction, $root_url, $HideInvisibleMen;
 
 		$zone_short = preg_replace('/[^a-zA-Z0-9_]/', '', (string)$zone_short);
 		$max_range = (int)$max_range;
-		if ($max_range < 25) {
-			$max_range = 25;
+		if ($max_range < 0) {
+			$max_range = 0;
 		}
 		if ($max_range > 500) {
 			$max_range = 500;
@@ -231,11 +303,18 @@ if (!function_exists('fetch_nearby_npc_spawns')) {
 			$invis = " AND $tbnpctypes.race!=127 AND $tbnpctypes.race!=240";
 		}
 
+		$nf = !empty($tbnpcfaction) ? $tbnpcfaction : 'npc_faction';
 		$query = "SELECT $tbnpctypes.id AS npc_id, $tbnpctypes.name AS npc_name,
-				$tbspawn2.x AS x, $tbspawn2.y AS y, $tbspawn2.z AS z
+				$tbspawn2.x AS x, $tbspawn2.y AS y, $tbspawn2.z AS z,
+				$tbnpctypes.aggroradius AS aggroradius,
+				$tbnpctypes.assistradius AS assistradius,
+				$tbnpctypes.npc_faction_id AS npc_faction_id,
+				IFNULL($nf.primaryfaction, 0) AS primary_faction_id,
+				IFNULL($nf.ignore_primary_assist, 0) AS ignore_primary_assist
 			FROM $tbspawn2
 			JOIN $tbspawnentry ON $tbspawnentry.spawngroupID = $tbspawn2.spawngroupID
 			JOIN $tbnpctypes ON $tbnpctypes.id = $tbspawnentry.npcID
+			LEFT JOIN $nf ON $nf.id = $tbnpctypes.npc_faction_id
 			WHERE $tbspawn2.zone = '" . addslashes($zone_short) . "'
 			AND $near_sql
 			$invis
@@ -277,6 +356,7 @@ if (!function_exists('fetch_nearby_npc_spawns')) {
 				} else {
 					$label = str_replace('_', ' ', (string)$row['npc_name']);
 				}
+				list($aggro, $assist) = map_effective_aggro_assist($row['aggroradius'], $row['assistradius']);
 				$best[$nid] = array(
 					'x' => $px,
 					'y' => $py,
@@ -287,6 +367,11 @@ if (!function_exists('fetch_nearby_npc_spawns')) {
 					'kind' => 'nearby',
 					'dist' => sqrt($min_d2),
 					'd2' => $min_d2,
+					'aggroradius' => $aggro,
+					'assistradius' => $assist,
+					'npc_faction_id' => (int)$row['npc_faction_id'],
+					'primary_faction_id' => (int)$row['primary_faction_id'],
+					'ignore_primary_assist' => (int)$row['ignore_primary_assist'],
 				);
 			}
 		}
@@ -463,18 +548,15 @@ if (!function_exists('render_interactive_map')) {
 		}
 		if ($has_nearby) {
 			echo "<button type='button' class='map-nearby-toggle' data-map-control='nearby' aria-pressed='true'>Hide nearby</button>\n";
-			echo "<label class='map-nearby-range' title='XY distance from focused spawn (static DB spawn points)'>";
+			echo "<label class='map-nearby-range' title='XY distance from page spawn (static DB spawn points)'>";
 			echo "Nearby dist <input type='range' min='" . (int)$nearby_min . "' max='" . (int)$nearby_max
 				. "' step='5' value='" . (int)$nearby_default . "' data-map-control='nearby-range'>";
 			echo " <span data-map-control='nearby-range-value'>" . (int)$nearby_default . "</span>";
 			echo " <span class='map-nearby-range-count' data-map-control='nearby-range-count'></span></label>\n";
-			echo "<span class='map-nearby-focus-inline'>Focus: <strong data-map-control='focus-label'>…</strong> ";
+			echo "<span class='map-nearby-focus-inline'>Selected: <strong data-map-control='focus-label'>…</strong> ";
 			echo "<a data-map-control='focus-open' href='#'>Open NPC</a></span>\n";
-			echo "<span class='map-nearby-nav-inline'>";
-			echo "<button type='button' data-map-control='nearby-prev' title='Previous nearby NPC'>&lt;</button> ";
-			echo "<span data-map-control='nearby-status'>0 / 0</span> ";
-			echo "<button type='button' data-map-control='nearby-next' title='Next nearby NPC'>&gt;</button>";
-			echo "</span>\n";
+			echo "<label class='map-agro-circles' title='Draw agro (red) and assist (yellow) radius for the selected NPC'>";
+			echo "<input type='checkbox' data-map-control='agro-circles'> Agro circles</label>\n";
 		}
 		echo "<label data-map-control-wrap='z-fade' class='map-z-fade' title='Off-level opacity: 0 / 5 / 10 / 15 / 20 / 50 / off'>";
 		echo "Z fade <input type='range' min='0' max='6' step='1' value='" . (int)$z_fade_step . "' data-map-control='z-fade'>";
@@ -510,7 +592,7 @@ if (!function_exists('render_interactive_map')) {
 			$hint .= ' Paths draws NPC grid routes and roam boxes; All zone paths loads every pathgrid in the zone.';
 		}
 		if ($has_nearby) {
-			$hint .= ' Nearby starts on: use Nearby dist to filter cyan rings; hover a ring for its name; prev/next or click to cycle focus in-place. Open NPC (or Ctrl-click a ring) loads the full page.';
+			$hint .= ' Nearby starts on: use Nearby dist to filter cyan rings; click a ring to select it on the map; Agro circles draws radii for the selection and recolors assist-linked neighbors. Open NPC (or Ctrl-click a ring) loads the full page.';
 		}
 		echo "<p class='map-hint'>" . htmlspecialchars($hint) . "</p>\n";
 		echo "</div>\n";
@@ -655,6 +737,7 @@ if (!function_exists('map_enrich_focus_points')) {
 	{
 		$npc_id = (int)$npc_id;
 		$url = $npc_id > 0 ? map_npc_page_url($npc_id, $zone_short, $prefer_quest) : '';
+		$meta = $npc_id > 0 ? map_npc_combat_meta($npc_id) : array();
 		$out = array();
 		foreach ((array)$points as $pt) {
 			if (!is_array($pt)) {
@@ -666,6 +749,9 @@ if (!function_exists('map_enrich_focus_points')) {
 			}
 			if (empty($pt['kind'])) {
 				$pt['kind'] = 'focus';
+			}
+			foreach ($meta as $k => $v) {
+				$pt[$k] = $v;
 			}
 			$out[] = $pt;
 		}
@@ -1246,7 +1332,7 @@ if (!function_exists('fetch_npc_event_cosspawn_points')) {
 				$label = 'NPC ' . $nid;
 			}
 			$kind = ($nid === $npc_id) ? 'focus' : 'cosspawn';
-			$points[] = array(
+			$pt = array(
 				'x' => (float)$row['x'],
 				'y' => (float)$row['y'],
 				'z' => (float)$row['z'],
@@ -1255,6 +1341,10 @@ if (!function_exists('fetch_npc_event_cosspawn_points')) {
 				'url' => map_npc_page_url($nid, $zone_short, true),
 				'kind' => $kind,
 			);
+			foreach (map_npc_combat_meta($nid) as $mk => $mv) {
+				$pt[$mk] = $mv;
+			}
+			$points[] = $pt;
 		}
 		mysqli_free_result($result);
 		return $points;
