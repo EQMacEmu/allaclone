@@ -4,6 +4,7 @@ include('../includes/config.php');
 include('../includes/functions.php');
 include('../includes/mysql.php');
 include('../includes/quest_helpers.php');
+include('../includes/map_helpers.php');
 
 if (empty($AllowQuestsNPC)) {
 	$Title = "Quests";
@@ -183,6 +184,42 @@ if ($rows == 0 && count($encounters) === 0) {
 			print "<p class='quest-npc-meta'>" . htmlspecialchars(implode(' · ', $meta)) . "</p>";
 		}
 		quest_print_encounter_walkthrough($db, $eid);
+		if (!quest_zone_skip_auto_spawn_map($aZone) && map_txt_available($aZone)) {
+			$encMap = fetch_encounter_map_data($eid, $aZone);
+			$encHasMap = count($encMap['spawnPoints']) > 0
+				|| count($encMap['pathPoints']) > 0
+				|| count($encMap['roamBoxes']) > 0;
+			if ($encHasMap) {
+				print "<h5>Encounter map</h5>";
+				print "<p class='quest-note'>Scripted spawn points and escort paths when known; wave candidates without coords are omitted. Nearby NPCs (toggle) are other static DB spawns around these points.</p>";
+				$enc_exclude = array();
+				foreach ($encMap['spawnPoints'] as $ept) {
+					if (!empty($ept['npc_id'])) {
+						$enc_exclude[] = (int)$ept['npc_id'];
+					}
+				}
+				$enc_base = $root_url . 'quests/zones.php?aZone=' . rawurlencode($aZone) . '#encounter-' . $eid;
+				$enc_opts = map_with_nearby_options(
+					$aZone,
+					$encMap['spawnPoints'],
+					array(
+						'all_paths_url' => $enc_base,
+						'npc_paths_url' => $enc_base,
+						'all_paths_active' => false,
+						'prefer_quest_focus' => true,
+					),
+					$enc_exclude
+				);
+				render_interactive_map(
+					$aZone,
+					$encMap['spawnPoints'],
+					$encMap['pathPoints'],
+					$encMap['roamBoxes'],
+					'spawns',
+					$enc_opts
+				);
+			}
+		}
 		print "<ul class='quest-npc-list quest-encounter-members'>";
 		$waveHidden = array();
 		foreach ($er['members'] as $mr) {

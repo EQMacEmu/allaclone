@@ -101,6 +101,17 @@ Dry-run and final import summaries report aggregated `unsupported_hints` (by kin
 
 Treat summaries as approximate. Fixture tests live under `quests/tests/`.
 
+### Quest spawn maps
+
+Zone encounter cards (`quests/zones.php`) and NPC quest pages (`quests/index.php`) render Brewall Konva maps from **literal** coords already in MySQL:
+
+- `quest_spawn` (including trade co-spawns and encounter-script spawns)
+- `quest_script_edge` spawn2/unique_spawn rows with non-null x/y
+- `quest_death_spawn` rows with literal coords
+- Member `spawn2` / pathgrid and `quest_move_to` pathing for escorts
+
+Dynamic `GetX()` / ChooseRandom positions are never invented. **`potimeb` is excluded** from auto encounter / multi-NPC spawn aggregation (phase scripts stay on `manual_potimeb.php` notes; a Time map would be a separate custom job).
+
 ## Tables
 
 Defined in `includes/sql/quests.sql` (`quest_npc`, `quest_trade*`, `quest_faction_*`, `quest_say_branch`, `quest_spawn`, `quest_death_spawn`, `quest_move_to`, `quest_npc_timer`, `quest_encounter`, `quest_encounter_member`, `quest_script_edge`, `quest_items`, `quest_import_meta`).

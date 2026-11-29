@@ -1501,3 +1501,340 @@ if (!function_exists('fetch_npc_map_pathing')) {
 		);
 	}
 }
+
+if (!function_exists('quest_zone_skip_auto_spawn_map')) {
+	/**
+	 * Zones excluded from auto encounter / multi-NPC quest spawn aggregation.
+	 * potimeb phase scripts need a custom map job, not parser reuse.
+	 */
+	function quest_zone_skip_auto_spawn_map($zone_short)
+	{
+		$zone_short = strtolower(preg_replace('/[^a-zA-Z0-9_]/', '', (string)$zone_short));
+		return $zone_short === 'potimeb';
+	}
+}
+
+if (!function_exists('map_quest_spawn_point')) {
+	/**
+	 * Build a labeled Konva spawn point for a quest-related NPC.
+	 */
+	function map_quest_spawn_point($npc_id, $x, $y, $z, $zone_short, $kind = 'cosspawn', $prefer_quest = true)
+	{
+		$npc_id = (int)$npc_id;
+		if ($npc_id <= 0 || !is_numeric($x) || !is_numeric($y)) {
+			return null;
+		}
+		$label = 'NPC ' . $npc_id;
+		$name = GetFieldByQuery('name', 'SELECT name FROM npc_types WHERE id=' . $npc_id);
+		if ($name) {
+			$label = function_exists('ReadableNpcName') ? ReadableNpcName($name) : str_replace('_', ' ', $name);
+		}
+		if ($kind !== 'focus' && $kind !== 'cosspawn' && $kind !== 'nearby') {
+			$kind = 'cosspawn';
+		}
+		$pt = array(
+			'x' => (float)$x,
+			'y' => (float)$y,
+			'z' => is_numeric($z) ? (float)$z : 0.0,
+			'label' => $label,
+			'npc_id' => $npc_id,
+			'kind' => $kind,
+		);
+		$url = map_npc_page_url($npc_id, $zone_short, $prefer_quest);
+		if ($url !== '') {
+			$pt['url'] = $url;
+		}
+		foreach (map_npc_combat_meta($npc_id) as $k => $v) {
+			$pt[$k] = $v;
+		}
+		return $pt;
+	}
+}
+
+if (!function_exists('map_quest_points_push')) {
+	/** Dedupe on npc_id|x|y|z into $out via $seen. */
+	function map_quest_points_push(&$out, &$seen, $pt)
+	{
+		if (!is_array($pt) || !isset($pt['x']) || !isset($pt['y'])) {
+			return;
+		}
+		$nid = isset($pt['npc_id']) ? (int)$pt['npc_id'] : 0;
+		$key = $nid . '|' . $pt['x'] . '|' . $pt['y'] . '|' . (isset($pt['z']) ? $pt['z'] : 0);
+		if (isset($seen[$key])) {
+			return;
+		}
+		$seen[$key] = true;
+		$out[] = $pt;
+	}
+}
+
+if (!function_exists('map_merge_pathing_bags')) {
+	/**
+	 * Merge pathPoints (assoc) + roamBoxes (list) from fetch_npc_map_pathing bags.
+	 * @return array{pathPoints: array, roamBoxes: array}
+	 */
+	function map_merge_pathing_bags($bags)
+	{
+		$paths = array();
+		$roam = array();
+		$roamSeen = array();
+		foreach ((array)$bags as $bag) {
+			if (!is_array($bag)) {
+				continue;
+			}
+			if (!empty($bag['pathPoints']) && is_array($bag['pathPoints'])) {
+				foreach ($bag['pathPoints'] as $k => $pts) {
+					$paths[$k] = $pts;
+				}
+			}
+			if (!empty($bag['roamBoxes']) && is_array($bag['roamBoxes'])) {
+				foreach ($bag['roamBoxes'] as $box) {
+					if (!is_array($box)) {
+						continue;
+					}
+					$rk = (isset($box['min_x']) ? $box['min_x'] : '') . '|'
+						. (isset($box['min_y']) ? $box['min_y'] : '') . '|'
+						. (isset($box['max_x']) ? $box['max_x'] : '') . '|'
+						. (isset($box['max_y']) ? $box['max_y'] : '');
+					if (isset($roamSeen[$rk])) {
+						continue;
+					}
+					$roamSeen[$rk] = true;
+					$roam[] = $box;
+				}
+			}
+		}
+		return array('pathPoints' => $paths, 'roamBoxes' => $roam);
+	}
+}
+
+if (!function_exists('fetch_encounter_map_data')) {
+	/**
+	 * Aggregate spawn markers + escort pathing for an encounter card map.
+	 * @return array{spawnPoints: array, pathPoints: array, roamBoxes: array}
+	 */
+	function fetch_encounter_map_data($encounter_id, $zone_short)
+	{
+		global $db, $tbquestencounter, $tbquestencountermember, $tbquestscriptedge, $tbquestspawn;
+
+		$empty = array('spawnPoints' => array(), 'pathPoints' => array(), 'roamBoxes' => array());
+		$encounter_id = (int)$encounter_id;
+		$zone_short = preg_replace('/[^a-zA-Z0-9_]/', '', (string)$zone_short);
+		if ($encounter_id <= 0 || $zone_short === '' || quest_zone_skip_auto_spawn_map($zone_short)) {
+			return $empty;
+		}
+		if (!map_txt_available($zone_short)) {
+			return $empty;
+		}
+		if (!function_exists('quest_encounter_tables_ready') || !quest_encounter_tables_ready($db)) {
+			return $empty;
+		}
+
+		$escZone = addslashes($zone_short);
+		$enc = null;
+		$eres = mysqli_query($db, "SELECT id, script_file FROM $tbquestencounter
+			WHERE id=$encounter_id AND zone_short='$escZone' LIMIT 1");
+		if ($eres && ($enc = mysqli_fetch_assoc($eres))) {
+			// ok
+		}
+		if ($eres) {
+			mysqli_free_result($eres);
+		}
+		if (!$enc) {
+			return $empty;
+		}
+
+		$members = array(); // npc_id => role
+		$mres = mysqli_query($db, "SELECT npc_id, role FROM $tbquestencountermember WHERE encounter_id=$encounter_id");
+		while ($mres && ($mr = mysqli_fetch_assoc($mres))) {
+			$members[(int)$mr['npc_id']] = $mr['role'];
+		}
+		if ($mres) {
+			mysqli_free_result($mres);
+		}
+
+		$points = array();
+		$seen = array();
+		$pathBags = array();
+		$pathRoles = array('escort' => true, 'town' => true, 'rooted' => true, 'partner' => true);
+
+		foreach ($members as $nid => $role) {
+			$nid = (int)$nid;
+			if ($nid <= 0) {
+				continue;
+			}
+			$isWave = ($role === 'wave_type');
+			if (!$isWave) {
+				$info = fetch_npc_display_map_spawns($nid, $zone_short);
+				$kind = ($role === 'escort' || $role === 'town' || $role === 'governor' || $role === 'boss')
+					? 'focus' : 'cosspawn';
+				foreach ($info['points'] as $raw) {
+					$pt = map_quest_spawn_point(
+						$nid,
+						isset($raw['x']) ? $raw['x'] : null,
+						isset($raw['y']) ? $raw['y'] : null,
+						isset($raw['z']) ? $raw['z'] : 0,
+						$zone_short,
+						$kind,
+						true
+					);
+					if ($pt) {
+						map_quest_points_push($points, $seen, $pt);
+					}
+				}
+				if (isset($pathRoles[$role])) {
+					$pathBags[] = fetch_npc_map_pathing($nid, $zone_short, false);
+				}
+			}
+		}
+
+		// Literal spawn coords from encounter control-flow edges.
+		$edgeRes = mysqli_query($db, "SELECT to_npc_id, x, y, z FROM $tbquestscriptedge
+			WHERE encounter_id=$encounter_id
+			AND edge_kind IN ('spawn2','unique_spawn')
+			AND x IS NOT NULL AND y IS NOT NULL
+			AND to_npc_id IS NOT NULL AND to_npc_id > 0
+			LIMIT 512");
+		while ($edgeRes && ($er = mysqli_fetch_assoc($edgeRes))) {
+			$nid = (int)$er['to_npc_id'];
+			$role = isset($members[$nid]) ? $members[$nid] : 'member';
+			$kind = ($role === 'escort' || $role === 'town' || $role === 'governor' || $role === 'boss')
+				? 'focus' : 'cosspawn';
+			$pt = map_quest_spawn_point($nid, $er['x'], $er['y'], $er['z'], $zone_short, $kind, true);
+			if ($pt) {
+				map_quest_points_push($points, $seen, $pt);
+			}
+		}
+		if ($edgeRes) {
+			mysqli_free_result($edgeRes);
+		}
+
+		// Literal quest_spawn rows from the encounter script file (helper bodies, etc.).
+		if (!empty($tbquestspawn) && !empty($enc['script_file'])) {
+			$sf = addslashes($enc['script_file']);
+			$spRes = @mysqli_query($db, "SELECT npc_id, x, y, z FROM $tbquestspawn
+				WHERE zone_short='$escZone' AND script_file='$sf'
+				LIMIT 512");
+			while ($spRes && ($sr = mysqli_fetch_assoc($spRes))) {
+				$nid = (int)$sr['npc_id'];
+				$role = isset($members[$nid]) ? $members[$nid] : 'member';
+				// Wave types only when they have concrete coords (this row).
+				$kind = ($role === 'escort' || $role === 'town' || $role === 'governor' || $role === 'boss')
+					? 'focus' : 'cosspawn';
+				$pt = map_quest_spawn_point($nid, $sr['x'], $sr['y'], $sr['z'], $zone_short, $kind, true);
+				if ($pt) {
+					map_quest_points_push($points, $seen, $pt);
+				}
+			}
+			if ($spRes) {
+				mysqli_free_result($spRes);
+			}
+		}
+
+		$merged = map_merge_pathing_bags($pathBags);
+		return array(
+			'spawnPoints' => $points,
+			'pathPoints' => $merged['pathPoints'],
+			'roamBoxes' => $merged['roamBoxes'],
+		);
+	}
+}
+
+if (!function_exists('fetch_npc_quest_spawn_map_points')) {
+	/**
+	 * Broad quest-related spawn markers for an NPC quest page:
+	 * trade cosspawns, forward quest_spawn, death_spawn coords, encounter layout.
+	 * @return array list of map points (may be empty)
+	 */
+	function fetch_npc_quest_spawn_map_points($npc_id, $zone_short)
+	{
+		global $db, $tbquestspawn, $tbquestdeathspawn;
+
+		$npc_id = (int)$npc_id;
+		$zone_short = preg_replace('/[^a-zA-Z0-9_]/', '', (string)$zone_short);
+		$points = array();
+		$seen = array();
+		if ($npc_id <= 0 || $zone_short === '' || quest_zone_skip_auto_spawn_map($zone_short)) {
+			return $points;
+		}
+
+		foreach (fetch_npc_event_cosspawn_points($npc_id, $zone_short) as $pt) {
+			map_quest_points_push($points, $seen, $pt);
+		}
+
+		$escZone = addslashes($zone_short);
+
+		// Forward: this NPC is the event source (turn-in / script owner).
+		if (!empty($tbquestspawn)) {
+			$tblOk = @mysqli_query($db, "SHOW TABLES LIKE '" . addslashes($tbquestspawn) . "'");
+			$hasSpawn = ($tblOk && mysqli_num_rows($tblOk) > 0);
+			if ($tblOk) {
+				mysqli_free_result($tblOk);
+			}
+			if ($hasSpawn) {
+				$fwd = mysqli_query($db, "SELECT npc_id, x, y, z FROM $tbquestspawn
+					WHERE zone_short='$escZone' AND source_npc_id=$npc_id
+					ORDER BY npc_id, id LIMIT 256");
+				while ($fwd && ($row = mysqli_fetch_assoc($fwd))) {
+					$nid = (int)$row['npc_id'];
+					$kind = ($nid === $npc_id) ? 'focus' : 'cosspawn';
+					$pt = map_quest_spawn_point($nid, $row['x'], $row['y'], $row['z'], $zone_short, $kind, true);
+					if ($pt) {
+						map_quest_points_push($points, $seen, $pt);
+					}
+				}
+				if ($fwd) {
+					mysqli_free_result($fwd);
+				}
+			}
+		}
+
+		// Death→spawn with literal coords.
+		if (!empty($tbquestdeathspawn) && function_exists('quest_death_spawn_table_ready')
+			&& quest_death_spawn_table_ready($db)) {
+			$dres = mysqli_query($db, "SELECT source_npc_id, spawned_npc_id, x, y, z FROM $tbquestdeathspawn
+				WHERE zone_short='$escZone'
+				AND x IS NOT NULL AND y IS NOT NULL
+				AND (source_npc_id=$npc_id OR spawned_npc_id=$npc_id)
+				LIMIT 256");
+			while ($dres && ($dr = mysqli_fetch_assoc($dres))) {
+				$spawned = (int)$dr['spawned_npc_id'];
+				$kind = ($spawned === $npc_id) ? 'focus' : 'cosspawn';
+				$pt = map_quest_spawn_point($spawned, $dr['x'], $dr['y'], $dr['z'], $zone_short, $kind, true);
+				if ($pt) {
+					map_quest_points_push($points, $seen, $pt);
+				}
+				// Also mark the corpse/source location when distinct and viewing the killer.
+				$src = (int)$dr['source_npc_id'];
+				if ($src > 0 && $src === $npc_id && $spawned !== $src) {
+					// Coords are the spawn destination; source already focus via display map elsewhere.
+				}
+			}
+			if ($dres) {
+				mysqli_free_result($dres);
+			}
+		}
+
+		// Encounter layout when this NPC is a non-wave member.
+		if (function_exists('quest_npc_encounters')) {
+			foreach (quest_npc_encounters($db, $npc_id, $zone_short) as $enc) {
+				if (isset($enc['role']) && $enc['role'] === 'wave_type') {
+					continue;
+				}
+				$data = fetch_encounter_map_data((int)$enc['id'], $zone_short);
+				foreach ($data['spawnPoints'] as $pt) {
+					if (!is_array($pt)) {
+						continue;
+					}
+					// Prefer focus ring for the page NPC.
+					if (isset($pt['npc_id']) && (int)$pt['npc_id'] === $npc_id) {
+						$pt['kind'] = 'focus';
+					}
+					map_quest_points_push($points, $seen, $pt);
+				}
+			}
+		}
+
+		return $points;
+	}
+}
