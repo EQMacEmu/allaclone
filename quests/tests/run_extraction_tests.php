@@ -25,7 +25,7 @@ function assert_true($cond, $msg) {
 	}
 }
 
-assert_true(ALLACLONE_LUA_QUEST_EXTRACT === '1.6.0', 'extractor version 1.6.0');
+assert_true(ALLACLONE_LUA_QUEST_EXTRACT === '1.7.0', 'extractor version 1.7.0');
 
 // Comment filtering must retain string contents and source locations.
 $commentRaw = file_get_contents($fixtures . '/comments.lua');
@@ -457,6 +457,58 @@ assert_true(isset($t3[2001]), 'register_npc_event id in spawn zone binds');
 $t4 = resolve_script_npcs('encounter', 'qeynos', array(2001), $npcMaps, $zoneIds, $spawnZones);
 assert_true(count($t4) === 0, 'register_npc_event id outside zone skipped');
 
+// Ring 5: trade co-spawns + encounter move_to / depop timers
+$ringTrade = parse_lua_file($fixtures . '/ringfive_trade.lua', 'ringfive_trade.lua');
+assert_true(count($ringTrade['trades']) === 1, 'ringfive trade extracts 1 turn-in');
+$ringSpawns = isset($ringTrade['trades'][0]['spawns']) ? $ringTrade['trades'][0]['spawns'] : array();
+assert_true(count($ringSpawns) === 6, 'ringfive trade has 6 literal spawns');
+$ringByNpc = array();
+foreach ($ringSpawns as $sp) {
+	$nid = (int)$sp['npc_id'];
+	if (!isset($ringByNpc[$nid])) {
+		$ringByNpc[$nid] = 0;
+	}
+	$ringByNpc[$nid]++;
+}
+assert_true(isset($ringByNpc[116020]) && $ringByNpc[116020] === 1, 'ringfive spawns 1x Scarbrow');
+assert_true(isset($ringByNpc[116021]) && $ringByNpc[116021] === 2, 'ringfive spawns 2x oracle');
+assert_true(isset($ringByNpc[116022]) && $ringByNpc[116022] === 3, 'ringfive spawns 3x invader');
+$litRing = extract_literal_quest_spawns(file_get_contents($fixtures . '/ringfive_trade.lua'), 'ringfive_trade.lua');
+assert_true(count($litRing) === 6 && (int)$litRing[0]['source_npc_id'] === 0, 'literal spawn scan has source_npc_id=0');
+
+$ringEnc = parse_lua_file($fixtures . '/ringfive_encounter.lua', 'encounters/ringfive_encounter.lua');
+$moveByNpc = array();
+$chooseGroups = array();
+foreach ($ringEnc['move_tos'] as $mt) {
+	$nid = (int)$mt['npc_id'];
+	if (!isset($moveByNpc[$nid])) {
+		$moveByNpc[$nid] = 0;
+	}
+	$moveByNpc[$nid]++;
+	if ((int)$mt['choose_group'] > 0) {
+		$chooseGroups[$nid][(int)$mt['choose_group']] = true;
+	}
+	if ($nid === 116020) {
+		assert_true($mt['timer_name'] === 'gogo', 'Scarbrow move_to under gogo timer');
+		assert_true((float)$mt['x'] == -350.0 && (float)$mt['y'] == -2653.0, 'Scarbrow move_to coords');
+	}
+}
+assert_true(isset($moveByNpc[116020]) && $moveByNpc[116020] === 1, 'Scarbrow 1 move_to');
+assert_true(isset($moveByNpc[116021]) && $moveByNpc[116021] === 2, 'oracle ChooseRandom 2 move_to');
+assert_true(isset($moveByNpc[116022]) && $moveByNpc[116022] === 3, 'invader ChooseRandom 3 move_to');
+assert_true(isset($chooseGroups[116021]) && count($chooseGroups[116021]) === 1, 'oracle arms share choose_group');
+assert_true(isset($chooseGroups[116022]) && count($chooseGroups[116022]) === 1, 'invader arms share choose_group');
+
+$depopMs = array();
+foreach ($ringEnc['npc_timers'] as $tm) {
+	if ($tm['timer_name'] === 'depop') {
+		$depopMs[(int)$tm['npc_id']] = (int)$tm['duration_ms'];
+	}
+}
+assert_true(isset($depopMs[116020]) && $depopMs[116020] === 5000, 'Scarbrow depop 5000ms');
+assert_true(isset($depopMs[116021]) && $depopMs[116021] === 20000, 'oracle depop 20000ms');
+assert_true(isset($depopMs[116022]) && $depopMs[116022] === 20000, 'invader depop 20000ms');
+
 fwrite(STDOUT, "\nLimitations (by design):\n");
 fwrite(STDOUT, "- Multiline check_turn_in / count_handed_item tables are not extracted.\n");
 fwrite(STDOUT, "- Variable item ids and ChooseRandom/math.random item rewards are not invented.\n");
@@ -469,5 +521,6 @@ fwrite(STDOUT, "- Encounter signal/timer/waypoint edges → quest_script_edge; w
 fwrite(STDOUT, "- Opaque phase/victory gates and math.random wave picks are not invented; potime prose overlays may remain.\n");
 fwrite(STDOUT, "- ipairs loop register_npc_event NPC ids without literal/const 3rd arg are unresolved.\n");
 fwrite(STDOUT, "- count_handed_item multi-id arrays are listed as Give items (OR vs AND approximate).\n");
+fwrite(STDOUT, "- Dynamic move_to args and non-literal set_timer durations are skipped; grid pathing unchanged.\n");
 fwrite(STDOUT, "\n$pass passed, $fail failed\n");
 exit($fail > 0 ? 1 : 0);

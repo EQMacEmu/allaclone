@@ -128,27 +128,58 @@ quest_print_npc_encounter_section($db, $npc_id, $zone);
 
 if (map_txt_available($zone)) {
 	$mapInfo = fetch_npc_display_map_spawns($npc_id, $zone);
-	if (count($mapInfo['points']) > 0) {
-		if ($mapInfo['source'] === 'quest') {
+	$cosPoints = fetch_npc_event_cosspawn_points($npc_id, $zone);
+	$all_paths = (isset($_GET['paths']) && $_GET['paths'] === 'all');
+	$pathing = fetch_npc_map_pathing($npc_id, $zone, $all_paths);
+	$mapPoints = $mapInfo['points'];
+	if (count($cosPoints) > 0) {
+		// Prefer labeled co-spawn set (includes this NPC + siblings) when available.
+		$mapPoints = $cosPoints;
+	} else {
+		$mapPoints = map_enrich_focus_points($mapPoints, $npc_id, $zone, true);
+	}
+	$hasMap = count($mapPoints) > 0
+		|| count($pathing['pathPoints']) > 0
+		|| count($pathing['roamBoxes']) > 0;
+	if ($hasMap) {
+		if (count($cosPoints) > 0) {
+			print "<h3>Quest event spawn map</h3>";
+			print "<p class='quest-note'>Spawn points from the shared quest event; click an orange sibling ring to open that NPC. Lines show scripted move_to destinations when present. Nearby NPCs (toggle) are other static DB spawns around these points.</p>";
+		} elseif ($mapInfo['source'] === 'quest') {
 			print "<h3>Quest spawn location</h3>";
 			print "<p class='quest-note'>No static spawn point in this zone; location taken from quest script spawn calls.</p>";
-		} else {
+		} elseif (count($mapInfo['points']) > 0) {
 			print "<h3>Spawn Map</h3>";
+		} else {
+			print "<h3>Quest pathing</h3>";
+			print "<p class='quest-note'>Scripted move_to destinations (no spawn point recorded for this NPC).</p>";
 		}
-		$all_paths = (isset($_GET['paths']) && $_GET['paths'] === 'all');
-		$pathing = fetch_npc_map_pathing($npc_id, $zone, $all_paths);
 		$quest_base = $root_url . 'quests/index.php?npc_id=' . (int)$npc_id . '&zone=' . rawurlencode($zone);
-		render_interactive_map(
+		$exclude_ids = array($npc_id);
+		foreach ($mapPoints as $mpt) {
+			if (!empty($mpt['npc_id'])) {
+				$exclude_ids[] = (int)$mpt['npc_id'];
+			}
+		}
+		$map_opts = map_with_nearby_options(
 			$zone,
-			$mapInfo['points'],
-			$pathing['pathPoints'],
-			$pathing['roamBoxes'],
-			'spawns',
+			$mapPoints,
 			array(
 				'all_paths_url' => $quest_base . '&paths=all',
 				'npc_paths_url' => $quest_base,
 				'all_paths_active' => $all_paths,
-			)
+				'focus_npc_id' => (int)$npc_id,
+				'prefer_quest_focus' => true,
+			),
+			$exclude_ids
+		);
+		render_interactive_map(
+			$zone,
+			$mapPoints,
+			$pathing['pathPoints'],
+			$pathing['roamBoxes'],
+			'spawns',
+			$map_opts
 		);
 	}
 }
@@ -273,6 +304,7 @@ if ($npcFactionId > 0) {
 	}
 }
 
+quest_print_npc_event_spawns($db, $npc_id, $zone);
 quest_print_npc_death_spawns($db, $npc_id, $zone);
 
 // Say branches

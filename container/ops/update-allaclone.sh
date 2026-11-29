@@ -15,8 +15,8 @@ for command in git rsync tar; do command -v "$command" >/dev/null; done
     echo 'Place container/ in the root of an Allaclone Git checkout.' >&2; exit 1;
 }
 [[ -z $(git -C "$source_dir" ls-files -u) ]] || { echo 'Resolve Git conflicts first.' >&2; exit 1; }
-# Ignore container state when checking application paths.
-if [[ -n $(find "$source_dir" \( -name .git -o -path "$source_dir/container" \) -prune -o -type l -print -quit) ]] ||
+# Ignore container state and the optional host_quests mount when checking application paths.
+if [[ -n $(find "$source_dir" \( -name .git -o -path "$source_dir/container" -o -path "$source_dir/host_quests" \) -prune -o -type l -print -quit) ]] ||
     git -C "$source_dir" ls-files --stage -- . ':!container' | grep '^160000 ' >/dev/null; then
     echo 'Source symlinks and submodules are not supported by this exporter.' >&2; exit 1
 fi

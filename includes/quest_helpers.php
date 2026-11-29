@@ -995,6 +995,205 @@ function quest_print_npc_encounter_section($db, $npcId, $zoneShort) {
 	}
 }
 
+/**
+ * Event co-spawns (trade etc.): roster with counts, coords, move_to, script depop.
+ */
+function quest_print_npc_event_spawns($db, $npcId, $zoneShort = '') {
+	global $AllowQuestsNPC, $tbquestspawn, $tbquestmoveto, $tbquestnpctimer, $root_url;
+
+	if (empty($AllowQuestsNPC) || empty($tbquestspawn)) {
+		return;
+	}
+	$res = @mysqli_query($db, "SHOW TABLES LIKE '" . addslashes($tbquestspawn) . "'");
+	if (!$res || mysqli_num_rows($res) === 0) {
+		if ($res) {
+			mysqli_free_result($res);
+		}
+		return;
+	}
+	mysqli_free_result($res);
+
+	$npcId = (int)$npcId;
+	$zoneClause = '';
+	if ($zoneShort !== '') {
+		$zoneClause = " AND zone_short='" . addslashes($zoneShort) . "'";
+	}
+
+	// Reverse: this NPC is spawned by a trade/event source.
+	$srcQ = "SELECT DISTINCT source_npc_id, zone_short, event_kind
+		FROM $tbquestspawn
+		WHERE npc_id=$npcId AND source_npc_id > 0
+		$zoneClause
+		ORDER BY zone_short, source_npc_id
+		LIMIT 20";
+	$srcRes = mysqli_query($db, $srcQ);
+	$sources = array();
+	if ($srcRes) {
+		while ($row = mysqli_fetch_assoc($srcRes)) {
+			$sources[] = $row;
+		}
+		mysqli_free_result($srcRes);
+	}
+
+	if (count($sources) > 0) {
+		print "<div class='list-wrapper'><p><strong>Appears from:</strong></p><ul>";
+		foreach ($sources as $row) {
+			$src = (int)$row['source_npc_id'];
+			$kind = htmlspecialchars($row['event_kind'] ? $row['event_kind'] : 'event');
+			$zone = htmlspecialchars($row['zone_short']);
+			$label = ($kind === 'trade') ? 'turn-in' : $kind;
+			print "<li>" . quest_npc_link_html($src, $root_url) . " $label"
+				. ($zoneShort === '' ? " ($zone)" : '')
+				. "</li>";
+		}
+		print "</ul></div>";
+	}
+
+	// Forward: this NPC's trades spawn others, OR show full event group when this NPC is a co-spawn.
+	$eventSources = array();
+	if (count($sources) > 0) {
+		foreach ($sources as $row) {
+			$eventSources[(int)$row['source_npc_id']] = $row['event_kind'];
+		}
+	} else {
+		// As the trading NPC: sources that spawn from this id
+		$fwd = mysqli_query($db, "SELECT DISTINCT source_npc_id, event_kind FROM $tbquestspawn
+			WHERE source_npc_id=$npcId $zoneClause LIMIT 5");
+		if ($fwd && mysqli_num_rows($fwd) > 0) {
+			while ($row = mysqli_fetch_assoc($fwd)) {
+				$eventSources[(int)$row['source_npc_id']] = $row['event_kind'];
+			}
+		}
+		if ($fwd) {
+			mysqli_free_result($fwd);
+		}
+	}
+	if (count($eventSources) === 0) {
+		return;
+	}
+
+	$srcList = implode(',', array_map('intval', array_keys($eventSources)));
+	$spawnQ = "SELECT npc_id, x, y, z, call_kind, source_npc_id, event_kind, script_file, line_no
+		FROM $tbquestspawn
+		WHERE source_npc_id IN ($srcList)
+		$zoneClause
+		ORDER BY source_npc_id, npc_id, line_no
+		LIMIT 256";
+	$spawnRes = mysqli_query($db, $spawnQ);
+	if (!$spawnRes || mysqli_num_rows($spawnRes) === 0) {
+		if ($spawnRes) {
+			mysqli_free_result($spawnRes);
+		}
+		return;
+	}
+
+	// Group by source then npc_id
+	$bySource = array();
+	while ($row = mysqli_fetch_assoc($spawnRes)) {
+		$sid = (int)$row['source_npc_id'];
+		$nid = (int)$row['npc_id'];
+		if (!isset($bySource[$sid])) {
+			$bySource[$sid] = array();
+		}
+		if (!isset($bySource[$sid][$nid])) {
+			$bySource[$sid][$nid] = array(
+				'call_kind' => $row['call_kind'],
+				'event_kind' => $row['event_kind'],
+				'coords' => array(),
+			);
+		}
+		$bySource[$sid][$nid]['coords'][] = array(
+			'x' => (float)$row['x'],
+			'y' => (float)$row['y'],
+			'z' => (float)$row['z'],
+		);
+	}
+	mysqli_free_result($spawnRes);
+
+	$hasMoveTable = false;
+	if (!empty($tbquestmoveto)) {
+		$mr = @mysqli_query($db, "SHOW TABLES LIKE '" . addslashes($tbquestmoveto) . "'");
+		$hasMoveTable = ($mr && mysqli_num_rows($mr) > 0);
+		if ($mr) {
+			mysqli_free_result($mr);
+		}
+	}
+	$hasTimerTable = false;
+	if (!empty($tbquestnpctimer)) {
+		$tr = @mysqli_query($db, "SHOW TABLES LIKE '" . addslashes($tbquestnpctimer) . "'");
+		$hasTimerTable = ($tr && mysqli_num_rows($tr) > 0);
+		if ($tr) {
+			mysqli_free_result($tr);
+		}
+	}
+
+	foreach ($bySource as $sid => $npcs) {
+		$ek = isset($eventSources[$sid]) ? $eventSources[$sid] : 'event';
+		$label = ($ek === 'trade') ? 'turn-in' : $ek;
+		print "<div class='list-wrapper'><p><strong>Event spawns</strong> (from " . quest_npc_link_html($sid, $root_url) . " $label):</p><ul>";
+		foreach ($npcs as $nid => $info) {
+			$count = count($info['coords']);
+			$ck = htmlspecialchars($info['call_kind'] ? $info['call_kind'] : 'spawn');
+			$coordBits = array();
+			foreach ($info['coords'] as $c) {
+				$coordBits[] = '(' . round($c['y']) . ', ' . round($c['x']) . ', ' . round($c['z']) . ')';
+			}
+			$coordBits = array_unique($coordBits);
+			print "<li>" . quest_npc_link_html($nid, $root_url)
+				. " ×$count ($ck) at " . htmlspecialchars(implode('; ', $coordBits));
+
+			if ($hasMoveTable) {
+				$zq = ($zoneShort !== '') ? " AND zone_short='" . addslashes($zoneShort) . "'" : '';
+				$mres = mysqli_query($db, "SELECT x, y, z, choose_group FROM $tbquestmoveto
+					WHERE npc_id=$nid $zq ORDER BY choose_group, id LIMIT 32");
+				if ($mres && mysqli_num_rows($mres) > 0) {
+					$byGroup = array();
+					while ($m = mysqli_fetch_assoc($mres)) {
+						$g = (int)$m['choose_group'];
+						$bit = '(' . round((float)$m['y']) . ', ' . round((float)$m['x']) . ', ' . round((float)$m['z']) . ')';
+						if (!isset($byGroup[$g])) {
+							$byGroup[$g] = array();
+						}
+						$byGroup[$g][] = $bit;
+					}
+					$moveParts = array();
+					foreach ($byGroup as $g => $bits) {
+						$bits = array_unique($bits);
+						if ($g > 0 && count($bits) > 1) {
+							$moveParts[] = implode(' or ', $bits);
+						} else {
+							$moveParts = array_merge($moveParts, $bits);
+						}
+					}
+					if (count($moveParts) > 0) {
+						print "; moves to " . htmlspecialchars(implode('; ', $moveParts));
+					}
+				}
+				if ($mres) {
+					mysqli_free_result($mres);
+				}
+			}
+
+			if ($hasTimerTable) {
+				$zq = ($zoneShort !== '') ? " AND zone_short='" . addslashes($zoneShort) . "'" : '';
+				$tres = mysqli_query($db, "SELECT duration_ms FROM $tbquestnpctimer
+					WHERE npc_id=$nid AND timer_name='depop' $zq
+					ORDER BY duration_ms LIMIT 1");
+				if ($tres && ($trow = mysqli_fetch_assoc($tres))) {
+					$sec = (int)round(((int)$trow['duration_ms']) / 1000);
+					print "; script depop " . htmlspecialchars(translate_time($sec));
+				}
+				if ($tres) {
+					mysqli_free_result($tres);
+				}
+			}
+
+			print "</li>";
+		}
+		print "</ul></div>";
+	}
+}
+
 function quest_print_npc_death_spawns($db, $npcId, $zoneShort = '') {
 	global $AllowQuestsNPC, $tbquestdeathspawn, $root_url, $hide_npc_id;
 

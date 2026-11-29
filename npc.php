@@ -647,17 +647,26 @@ if ($npc_map_short_name !== '' && map_txt_available($npc_map_short_name)) {
 				mysqli_free_result($qcheck);
 			}
 		}
-		render_interactive_map(
+		$map_points = map_enrich_focus_points($mapInfo['points'], $id, $npc_map_short_name, false);
+		$map_opts = map_with_nearby_options(
 			$npc_map_short_name,
-			$mapInfo['points'],
-			$pathing['pathPoints'],
-			$pathing['roamBoxes'],
-			'spawns',
+			$map_points,
 			array(
 				'all_paths_url' => $all_paths_url,
 				'npc_paths_url' => $npc_paths_url,
 				'all_paths_active' => $all_paths,
-			)
+				'focus_npc_id' => (int)$id,
+				'push_state_npc' => true,
+			),
+			array($id)
+		);
+		render_interactive_map(
+			$npc_map_short_name,
+			$map_points,
+			$pathing['pathPoints'],
+			$pathing['roamBoxes'],
+			'spawns',
+			$map_opts
 		);
 	}
 }

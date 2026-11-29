@@ -102,6 +102,7 @@ CREATE TABLE IF NOT EXISTS `quest_say_branch` (
 ) ENGINE=MyISAM DEFAULT CHARSET=latin1;
 
 -- Literal eq.spawn2 / unique_spawn coords from zone scripts (quest-popped NPCs).
+-- source_npc_id/event_kind set when the spawn sits in a trade (or similar) handler.
 CREATE TABLE IF NOT EXISTS `quest_spawn` (
   `id` int(11) NOT NULL AUTO_INCREMENT,
   `zone_short` varchar(64) NOT NULL DEFAULT '',
@@ -113,6 +114,42 @@ CREATE TABLE IF NOT EXISTS `quest_spawn` (
   `script_file` varchar(255) NOT NULL DEFAULT '',
   `line_no` int(11) NOT NULL DEFAULT '0',
   `call_kind` varchar(32) NOT NULL DEFAULT '',
+  `source_npc_id` int(11) NOT NULL DEFAULT '0',
+  `event_kind` varchar(32) NOT NULL DEFAULT '',
+  PRIMARY KEY (`id`),
+  KEY `npc_zone` (`npc_id`,`zone_short`),
+  KEY `zone_short` (`zone_short`),
+  KEY `source_npc_id` (`source_npc_id`)
+) ENGINE=MyISAM DEFAULT CHARSET=latin1;
+
+-- Literal eq.move_to destinations (quest pathing; ChooseRandom arms share choose_group).
+CREATE TABLE IF NOT EXISTS `quest_move_to` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `zone_short` varchar(64) NOT NULL DEFAULT '',
+  `npc_id` int(11) NOT NULL DEFAULT '0',
+  `x` double NOT NULL DEFAULT '0',
+  `y` double NOT NULL DEFAULT '0',
+  `z` double NOT NULL DEFAULT '0',
+  `heading` double NOT NULL DEFAULT '0',
+  `pause` tinyint(4) NOT NULL DEFAULT '0',
+  `timer_name` varchar(64) NOT NULL DEFAULT '',
+  `choose_group` int(11) NOT NULL DEFAULT '0',
+  `script_file` varchar(255) NOT NULL DEFAULT '',
+  `line_no` int(11) NOT NULL DEFAULT '0',
+  PRIMARY KEY (`id`),
+  KEY `npc_zone` (`npc_id`,`zone_short`),
+  KEY `zone_short` (`zone_short`)
+) ENGINE=MyISAM DEFAULT CHARSET=latin1;
+
+-- Literal eq.set_timer("name", ms) from NPC handlers (script depop etc.).
+CREATE TABLE IF NOT EXISTS `quest_npc_timer` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `zone_short` varchar(64) NOT NULL DEFAULT '',
+  `npc_id` int(11) NOT NULL DEFAULT '0',
+  `timer_name` varchar(64) NOT NULL DEFAULT '',
+  `duration_ms` int(11) NOT NULL DEFAULT '0',
+  `script_file` varchar(255) NOT NULL DEFAULT '',
+  `line_no` int(11) NOT NULL DEFAULT '0',
   PRIMARY KEY (`id`),
   KEY `npc_zone` (`npc_id`,`zone_short`),
   KEY `zone_short` (`zone_short`)

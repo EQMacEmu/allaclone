@@ -3,6 +3,7 @@ include('./includes/constantes.php');
 include('./includes/config.php');
 include($includes_dir.'mysql.php');
 include($includes_dir.'functions.php');
+include($includes_dir.'map_helpers.php');
 
 $id   = (isset($_GET[  'id']) ? $_GET[  'id'] : '');
 
@@ -19,6 +20,10 @@ $query="SELECT $tbspawngroup.name AS sgname, $tbspawn2.*,
           AND $tbspawn2.zone=$tbzones.short_name";
 $result=mysqli_query($db, $query) or message_die('spawngroup.php','MYSQL_QUERY',$query,mysqli_error($db));
 $spawn=mysqli_fetch_array($result);
+if (!$spawn) {
+	header("Location: index.php");
+	exit();
+}
 $Title=$spawn["sgname"] ." (".$spawn["zone"]." : ".floor($spawn["y"]).",".floor($spawn["x"]).",".floor($spawn["z"]).")";
 $x=floor($spawn["x"]);
 $y=floor($spawn["y"]);
@@ -29,6 +34,29 @@ include($includes_dir.'headers.php');
 if (!isset($id) || $id=='') { print "<script>document.location=\"index.php\";</script>"; }
 
 print "<div class='spawngroup-wrapper'>";
+
+$map_bundle = fetch_spawngroup_map_bundle((int)$id);
+if ($map_bundle && map_txt_available($map_bundle['zone_short'])) {
+	print "<div class='spawngroup-map'>";
+	print "<h3>Spawn Map</h3>";
+	print "<p class='map-hint'>Yellow rings are this spawngroup's spawn2 points. Nearby starts on (Show/Hide nearby) for other static DB spawns around them (same idea as the list below).</p>";
+	$map_opts = map_with_nearby_options(
+		$map_bundle['zone_short'],
+		$map_bundle['points'],
+		array(),
+		$map_bundle['member_npc_ids']
+	);
+	render_interactive_map(
+		$map_bundle['zone_short'],
+		$map_bundle['points'],
+		$map_bundle['pathPoints'],
+		$map_bundle['roamBoxes'],
+		'spawns',
+		$map_opts
+	);
+	print "</div>";
+}
+
 print "<div class='spawngroup-info'>";
 print "<ul>";
 $filter = gatefilter(array($tbspawnentry));

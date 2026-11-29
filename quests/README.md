@@ -72,6 +72,9 @@ From each zone’s `*.lua` scripts:
 - **PotimeB exception:** `quests/manual_potimeb.php` adds phase / trial / shadow-loot notes for `potimeb/encounters/Phase*.lua` where opaque state remains; structural signal/spawn edges come from the encounter walker when present
 - **Callers exception:** `quests/manual_callers.php` records fungusgrove blargrot→contract start / contract-return stop (GetID loops + table-driven contract ids); waves continue until stop or caller death
 - Literal `eq.spawn2` / `eq.unique_spawn` (and `quest::` equivalents) with numeric x/y/z into `quest_spawn`
+- Trade-branch spawns also store `source_npc_id` / `event_kind=trade` so quest pages can list co-spawns (counts + coords)
+- Literal `eq.move_to(x,y,z[,h[,pause]])` (including `eq.ChooseRandom` arms) into `quest_move_to`, bound via classic `event_timer`/`event_spawn`/`event_combat` or `register_npc_event` callbacks
+- Literal `eq.set_timer("name", ms)` into `quest_npc_timer` (quest pages surface `depop` as script depop time)
 - Literal `MovePC(zone, x, y, z[, h])` on the player (`e.other` / `e.self` / `CastToClient()`): annotated on say/`event_enter` branches and on turn-ins via `quest_trade.effect_notes` (non-literal destinations are hinted, not invented)
 
 Scripts bind to `npc_types.id` the way the server loads them: `<npc_id>.lua`, or `<npc_name>.lua` matched against NPCs belonging to that zone (id range or a spawn point there). Classic scripts may also bind ids from `eq.register_npc_event` **that also belong to the zone**. Encounter scripts with named say/trade callbacks bind those NPC ids only (not every registered event target).
@@ -86,6 +89,8 @@ Dry-run and final import summaries report aggregated `unsupported_hints` (by kin
 - Variable / concatenated item ids
 - `eq.ChooseRandom` / `math.random` item slots (not recorded as guaranteed rewards; literal items with random coins may be kept with a partial hint)
 - Dynamic spawn coords (`GetX()` etc.) for `quest_spawn` map points (death edges still record the NPC link with NULL coords)
+- Dynamic `eq.move_to` arguments and non-literal `eq.set_timer` durations (not invented)
+- Spawn2 `pathgrid` / `grid_entries` pathing is unchanged (separate from quest `move_to`)
 - Helper death spawns beyond one call level, or helpers whose spawn NPC id cannot be bound from call args
 - `eq.ChooseRandom` / non-literal NPC ids in death `spawn2` / `unique_spawn` when ChooseRandom args cannot all resolve to literal/local-const ints
 - Nested wave / MOBS table registrations (`pairs`, `ipairs` of tables) — use manual overlays for phase notes; flat `ipairs(local_int_array)` still expands
@@ -98,4 +103,4 @@ Treat summaries as approximate. Fixture tests live under `quests/tests/`.
 
 ## Tables
 
-Defined in `includes/sql/quests.sql` (`quest_npc`, `quest_trade*`, `quest_faction_*`, `quest_say_branch`, `quest_spawn`, `quest_death_spawn`, `quest_encounter`, `quest_encounter_member`, `quest_script_edge`, `quest_items`, `quest_import_meta`).
+Defined in `includes/sql/quests.sql` (`quest_npc`, `quest_trade*`, `quest_faction_*`, `quest_say_branch`, `quest_spawn`, `quest_death_spawn`, `quest_move_to`, `quest_npc_timer`, `quest_encounter`, `quest_encounter_member`, `quest_script_edge`, `quest_items`, `quest_import_meta`).

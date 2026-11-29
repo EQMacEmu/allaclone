@@ -70,7 +70,8 @@ if ($mode == "npcs") {
 	if (map_txt_available($name)) {
 		print "<h2>Map</h2>";
 		$spawn_pts = fetch_zone_succor_spawn($zone);
-		render_interactive_map($name, $spawn_pts, array(), array(), 'zone');
+		$map_opts = map_with_nearby_options($name, $spawn_pts, array(), array());
+		render_interactive_map($name, $spawn_pts, array(), array(), 'zone', $map_opts);
 	}
 
 	$query = "SELECT $tbnpctypes.id,$tbnpctypes.class,$tbnpctypes.level,$tbnpctypes.maxlevel,$tbnpctypes.race,$tbnpctypes.name,$tbnpctypes.maxlevel

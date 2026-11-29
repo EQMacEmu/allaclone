@@ -3799,10 +3799,19 @@ table#resists-table th,
 
 .spawngroup-wrapper {
   display: flex;
+  flex-wrap: wrap;
   grid-area: pageContent;
   width: 100%;
   max-width: 1260px;
   margin: 0 auto;
+}
+.spawngroup-wrapper .spawngroup-map {
+  flex: 1 1 100%;
+  box-sizing: border-box;
+  padding: 10px;
+}
+.spawngroup-wrapper .spawngroup-map .map-hint {
+  margin-top: 0;
 }
 .spawngroup-wrapper .spawngroup-info,.spawngroup-nearby {
   flex: 1 1 45%;
@@ -3949,9 +3958,57 @@ table#resists-table th,
 .map-controls .map-z-floor[hidden] {
   display: none !important;
 }
-.map-controls .map-z-fade input[type="range"] {
+.map-controls .map-z-fade input[type="range"],
+.map-controls .map-nearby-range input[type="range"] {
   width: 7rem;
   vertical-align: middle;
+}
+.map-controls .map-nearby-range [data-map-control="nearby-range-value"] {
+  min-width: 2.5rem;
+  font-variant-numeric: tabular-nums;
+}
+.map-controls .map-nearby-range-count {
+  color: #355;
+  font-variant-numeric: tabular-nums;
+}
+.map-controls button.map-nearby-toggle {
+  font-weight: 700;
+  background: #dceef5;
+  border-color: #2a7a9b;
+}
+.map-controls button.map-nearby-toggle.is-active {
+  background: #2a7a9b;
+  color: #fff;
+}
+.map-controls .map-nearby-focus-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 18rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.map-controls .map-nearby-focus-inline a {
+  flex-shrink: 0;
+}
+.map-controls .map-nearby-nav-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.map-controls .map-nearby-nav-inline button {
+  min-width: 1.6rem;
+  padding: 2px 6px;
+  border: 1px solid #888;
+  background: #fff;
+  cursor: pointer;
+  font-size: 13px;
+}
+.map-controls [data-map-control="nearby-status"] {
+  font-variant-numeric: tabular-nums;
+  min-width: 3.5rem;
+  text-align: center;
 }
 .map-controls .map-z-fade [data-map-control="z-fade-value"] {
   min-width: 2.5rem;

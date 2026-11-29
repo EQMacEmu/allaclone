@@ -80,6 +80,237 @@ if (!function_exists('map_world_to_canvas')) {
 	}
 }
 
+if (!function_exists('map_sanitize_spawn_point')) {
+	/**
+	 * Normalize a spawn/nearby point for JSON config (spawn2 /loc axes).
+	 * Optional: label, npc_id, url, kind (focus|nearby|cosspawn), dist.
+	 */
+	function map_sanitize_spawn_point($pt)
+	{
+		if (!is_array($pt) || !isset($pt['x']) || !isset($pt['y'])) {
+			return null;
+		}
+		$entry = array(
+			'x' => (float)$pt['x'],
+			'y' => (float)$pt['y'],
+		);
+		if (isset($pt['z']) && is_numeric($pt['z'])) {
+			$entry['z'] = (float)$pt['z'];
+		}
+		if (!empty($pt['label'])) {
+			$entry['label'] = (string)$pt['label'];
+		}
+		if (isset($pt['npc_id']) && (int)$pt['npc_id'] > 0) {
+			$entry['npc_id'] = (int)$pt['npc_id'];
+		}
+		if (!empty($pt['url'])) {
+			$entry['url'] = (string)$pt['url'];
+		}
+		if (!empty($pt['kind'])) {
+			$kind = (string)$pt['kind'];
+			if ($kind === 'focus' || $kind === 'nearby' || $kind === 'cosspawn') {
+				$entry['kind'] = $kind;
+			}
+		}
+		if (isset($pt['dist']) && is_numeric($pt['dist'])) {
+			$entry['dist'] = (float)$pt['dist'];
+		}
+		return $entry;
+	}
+}
+
+if (!function_exists('map_npc_page_url')) {
+	/**
+	 * NPC page URL; quest detail URL when quest browsing is on and a row exists for this zone.
+	 */
+	function map_npc_page_url($npc_id, $zone_short, $prefer_quest = false)
+	{
+		global $db, $root_url, $AllowQuestsNPC, $tbquestnpc;
+
+		$npc_id = (int)$npc_id;
+		$zone_short = preg_replace('/[^a-zA-Z0-9_]/', '', (string)$zone_short);
+		if ($npc_id <= 0) {
+			return '';
+		}
+		$npc_url = $root_url . 'npc.php?id=' . $npc_id;
+		if (!$prefer_quest || empty($AllowQuestsNPC) || $zone_short === '' || empty($tbquestnpc)) {
+			return $npc_url;
+		}
+		if (!function_exists('quest_tables_ready') || !quest_tables_ready($db)) {
+			return $npc_url;
+		}
+		$q = mysqli_query($db, "SELECT 1 FROM $tbquestnpc WHERE npc_id=$npc_id
+			AND zone_short='" . addslashes($zone_short) . "' LIMIT 1");
+		$has = ($q && mysqli_num_rows($q) > 0);
+		if ($q) {
+			mysqli_free_result($q);
+		}
+		if ($has && function_exists('quest_npc_detail_url')) {
+			return quest_npc_detail_url($npc_id, $zone_short);
+		}
+		return $npc_url;
+	}
+}
+
+if (!function_exists('fetch_nearby_npc_spawns')) {
+	/**
+	 * Static spawn2 NPCs near one or more anchors (XY range + |Δz|<20).
+	 * One closest point per npc_types.id; ordered by distance. Not live pops.
+	 *
+	 * @param string $zone_short
+	 * @param array  $anchors list of {x,y,z?}
+	 * @param int    $max_range XY radius to fetch (slider max; JS filters down)
+	 * @param array  $exclude_npc_ids npc_types.id values to omit
+	 * @param int    $cap max unique NPCs returned
+	 * @return array list of {x,y,z,label,npc_id,url,kind=nearby,dist}
+	 */
+	function fetch_nearby_npc_spawns($zone_short, $anchors, $max_range = 500, $exclude_npc_ids = array(), $cap = 200)
+	{
+		global $db, $tbspawn2, $tbspawnentry, $tbnpctypes, $root_url, $HideInvisibleMen;
+
+		$zone_short = preg_replace('/[^a-zA-Z0-9_]/', '', (string)$zone_short);
+		$max_range = (int)$max_range;
+		if ($max_range < 25) {
+			$max_range = 25;
+		}
+		if ($max_range > 500) {
+			$max_range = 500;
+		}
+		$cap = (int)$cap;
+		if ($cap < 1) {
+			$cap = 200;
+		}
+		if ($cap > 256) {
+			$cap = 256;
+		}
+		if ($zone_short === '' || !is_array($anchors) || count($anchors) === 0) {
+			return array();
+		}
+
+		$safe_anchors = array();
+		foreach ($anchors as $a) {
+			if (!is_array($a) || !isset($a['x']) || !isset($a['y'])) {
+				continue;
+			}
+			$safe_anchors[] = array(
+				'x' => (float)$a['x'],
+				'y' => (float)$a['y'],
+				'z' => (isset($a['z']) && is_numeric($a['z'])) ? (float)$a['z'] : null,
+			);
+		}
+		if (count($safe_anchors) === 0) {
+			return array();
+		}
+
+		$exclude = array();
+		foreach ((array)$exclude_npc_ids as $eid) {
+			$eid = (int)$eid;
+			if ($eid > 0) {
+				$exclude[$eid] = true;
+			}
+		}
+
+		$range2 = $max_range * $max_range;
+		$or_parts = array();
+		foreach ($safe_anchors as $a) {
+			$ax = (float)$a['x'];
+			$ay = (float)$a['y'];
+			$xy = "(($ax-$tbspawn2.x)*($ax-$tbspawn2.x)+($ay-$tbspawn2.y)*($ay-$tbspawn2.y))<$range2";
+			if ($a['z'] !== null) {
+				$az = (float)$a['z'];
+				$or_parts[] = "($xy AND (ABS($az-$tbspawn2.z)<20))";
+			} else {
+				$or_parts[] = "($xy)";
+			}
+		}
+		$near_sql = '(' . implode(' OR ', $or_parts) . ')';
+
+		$filter = function_exists('gatefilter') ? gatefilter(array($tbspawnentry, $tbspawn2)) : '';
+		$invis = '';
+		if (!empty($HideInvisibleMen)) {
+			$invis = " AND $tbnpctypes.race!=127 AND $tbnpctypes.race!=240";
+		}
+
+		$query = "SELECT $tbnpctypes.id AS npc_id, $tbnpctypes.name AS npc_name,
+				$tbspawn2.x AS x, $tbspawn2.y AS y, $tbspawn2.z AS z
+			FROM $tbspawn2
+			JOIN $tbspawnentry ON $tbspawnentry.spawngroupID = $tbspawn2.spawngroupID
+			JOIN $tbnpctypes ON $tbnpctypes.id = $tbspawnentry.npcID
+			WHERE $tbspawn2.zone = '" . addslashes($zone_short) . "'
+			AND $near_sql
+			$invis
+			$filter
+			LIMIT 2000";
+		$result = mysqli_query($db, $query);
+		if (!$result) {
+			return array();
+		}
+
+		$best = array();
+		while ($row = mysqli_fetch_assoc($result)) {
+			$nid = (int)$row['npc_id'];
+			if ($nid <= 0 || isset($exclude[$nid])) {
+				continue;
+			}
+			$px = (float)$row['x'];
+			$py = (float)$row['y'];
+			$pz = (float)$row['z'];
+			$min_d2 = null;
+			foreach ($safe_anchors as $a) {
+				$dx = $a['x'] - $px;
+				$dy = $a['y'] - $py;
+				$d2 = $dx * $dx + $dy * $dy;
+				if ($a['z'] !== null && abs($a['z'] - $pz) >= 20) {
+					continue;
+				}
+				if ($min_d2 === null || $d2 < $min_d2) {
+					$min_d2 = $d2;
+				}
+			}
+			if ($min_d2 === null || $min_d2 > $range2) {
+				continue;
+			}
+			if (!isset($best[$nid]) || $min_d2 < $best[$nid]['d2']) {
+				$label = $row['npc_name'];
+				if (function_exists('ReadableNpcName')) {
+					$label = ReadableNpcName($row['npc_name']);
+				} else {
+					$label = str_replace('_', ' ', (string)$row['npc_name']);
+				}
+				$best[$nid] = array(
+					'x' => $px,
+					'y' => $py,
+					'z' => $pz,
+					'label' => $label,
+					'npc_id' => $nid,
+					'url' => $root_url . 'npc.php?id=' . $nid,
+					'kind' => 'nearby',
+					'dist' => sqrt($min_d2),
+					'd2' => $min_d2,
+				);
+			}
+		}
+		mysqli_free_result($result);
+
+		uasort($best, function ($a, $b) {
+			if ($a['d2'] == $b['d2']) {
+				return strcmp($a['label'], $b['label']);
+			}
+			return ($a['d2'] < $b['d2']) ? -1 : 1;
+		});
+
+		$out = array();
+		foreach ($best as $row) {
+			unset($row['d2']);
+			$out[] = $row;
+			if (count($out) >= $cap) {
+				break;
+			}
+		}
+		return $out;
+	}
+}
+
 if (!function_exists('render_interactive_map')) {
 	/**
 	 * Emit map controls + Konva container + boot config.
@@ -89,11 +320,12 @@ if (!function_exists('render_interactive_map')) {
 	 * @param array  $path_points  optional map of path id => list of {x,y}
 	 * @param array  $roam_boxes   optional list of min_x,max_x,min_y,max_y (spawn2/loc axes)
 	 * @param string $fit          initial view: 'spawns' (frame spawn points) or 'zone' (whole map)
-	 * @param array  $options      optional: all_paths_url, all_paths_active, npc_paths_url
+	 * @param array  $options      optional: all_paths_url, all_paths_active, npc_paths_url,
+	 *                             nearby_points, nearby_default_range, nearby_max_range, nearby_min_range
 	 */
 	function render_interactive_map($short_name, $spawn_points = array(), $path_points = array(), $roam_boxes = array(), $fit = 'spawns', $options = array())
 	{
-		global $map_txt_url, $root_url;
+		global $map_txt_url, $root_url, $SpawngroupAroundRange;
 		static $map_render_seq = 0;
 		static $map_scripts_emitted = false;
 
@@ -106,21 +338,43 @@ if (!function_exists('render_interactive_map')) {
 
 		$safe_points = array();
 		foreach ($spawn_points as $pt) {
-			if (!isset($pt['x']) || !isset($pt['y'])) {
-				continue;
+			$entry = map_sanitize_spawn_point($pt);
+			if ($entry !== null) {
+				$safe_points[] = $entry;
 			}
-			$entry = array(
-				'x' => (float)$pt['x'],
-				'y' => (float)$pt['y'],
-			);
-			if (isset($pt['z']) && is_numeric($pt['z'])) {
-				$entry['z'] = (float)$pt['z'];
-			}
-			if (!empty($pt['label'])) {
-				$entry['label'] = (string)$pt['label'];
-			}
-			$safe_points[] = $entry;
 		}
+
+		$safe_nearby = array();
+		$nearby_src = isset($options['nearby_points']) && is_array($options['nearby_points'])
+			? $options['nearby_points'] : array();
+		foreach ($nearby_src as $pt) {
+			$entry = map_sanitize_spawn_point($pt);
+			if ($entry !== null) {
+				if (empty($entry['kind'])) {
+					$entry['kind'] = 'nearby';
+				}
+				$safe_nearby[] = $entry;
+			}
+		}
+
+		$nearby_min = isset($options['nearby_min_range']) ? (int)$options['nearby_min_range'] : 0;
+		$nearby_max = isset($options['nearby_max_range']) ? (int)$options['nearby_max_range'] : 500;
+		$nearby_default = isset($options['nearby_default_range'])
+			? (int)$options['nearby_default_range']
+			: (isset($SpawngroupAroundRange) ? (int)$SpawngroupAroundRange : 100);
+		if ($nearby_min < 0) {
+			$nearby_min = 0;
+		}
+		if ($nearby_max < $nearby_min) {
+			$nearby_max = 500;
+		}
+		if ($nearby_default < $nearby_min) {
+			$nearby_default = $nearby_min;
+		}
+		if ($nearby_default > $nearby_max) {
+			$nearby_default = $nearby_max;
+		}
+		$has_nearby = count($safe_nearby) > 0;
 
 		$safe_roam = array();
 		foreach ($roam_boxes as $box) {
@@ -149,6 +403,19 @@ if (!function_exists('render_interactive_map')) {
 		$suffix = '-' . $map_render_seq;
 		$container_id = 'konva-container' . $suffix;
 		$controls_id = 'map-controls' . $suffix;
+		$focus_npc_id = isset($options['focus_npc_id']) ? (int)$options['focus_npc_id'] : 0;
+		if ($focus_npc_id <= 0) {
+			foreach ($safe_points as $sp) {
+				if (!empty($sp['npc_id'])) {
+					$focus_npc_id = (int)$sp['npc_id'];
+					break;
+				}
+			}
+		}
+		$map_focus_url = isset($options['map_focus_url']) ? (string)$options['map_focus_url'] : ($root_url . 'map_focus.php');
+		$push_state_npc = !empty($options['push_state_npc']);
+		$prefer_quest_focus = !empty($options['prefer_quest_focus']);
+		$can_cycle_focus = ($map_focus_url !== '' && $short_name !== '');
 
 		$config = array(
 			'containerId' => $container_id,
@@ -156,11 +423,22 @@ if (!function_exists('render_interactive_map')) {
 			'mapBaseUrl' => $map_txt_url,
 			'layerFiles' => $layers,
 			'spawnPoints' => $safe_points,
+			'nearbyPoints' => $safe_nearby,
+			'nearbyDefaultRange' => $nearby_default,
+			'nearbyMaxRange' => $nearby_max,
+			'nearbyMinRange' => $nearby_min,
+			'nearbyEnabled' => $has_nearby,
 			'pathPoints' => $path_points ? $path_points : new stdClass(),
 			'roamBoxes' => $safe_roam,
 			'fit' => ($fit === 'zone') ? 'zone' : 'spawns',
 			'zFadeStep' => $z_fade_step,
 			'showPaths' => $has_paths,
+			'zoneShort' => $short_name,
+			'focusNpcId' => $focus_npc_id,
+			'mapFocusUrl' => $map_focus_url,
+			'pushStateNpc' => $push_state_npc,
+			'preferQuestFocus' => $prefer_quest_focus,
+			'allPathsActive' => !empty($options['all_paths_active']),
 		);
 
 		echo "<div class='interactive-map-wrap'>\n";
@@ -169,8 +447,9 @@ if (!function_exists('render_interactive_map')) {
 		if (count($safe_points) > 0) {
 			echo "<label><input type='checkbox' data-map-control='animate'> Animate spawns</label>\n";
 		}
-		if ($has_paths) {
-			echo "<label><input type='checkbox' data-map-control='paths' checked> Paths</label>\n";
+		// Paths control stays available when focus cycling can load pathgrids dynamically.
+		if ($has_paths || ($can_cycle_focus && $has_nearby)) {
+			echo "<label><input type='checkbox' data-map-control='paths'" . ($has_paths ? ' checked' : '') . "> Paths</label>\n";
 		}
 		$all_paths_url = isset($options['all_paths_url']) ? (string)$options['all_paths_url'] : '';
 		$npc_paths_url = isset($options['npc_paths_url']) ? (string)$options['npc_paths_url'] : '';
@@ -181,6 +460,21 @@ if (!function_exists('render_interactive_map')) {
 			echo "<label><input type='checkbox' data-map-control='all-paths'" . ($all_paths_active ? ' checked' : '')
 				. " data-map-href='" . htmlspecialchars($toggle_href, ENT_QUOTES) . "'> "
 				. htmlspecialchars($toggle_label) . "</label>\n";
+		}
+		if ($has_nearby) {
+			echo "<button type='button' class='map-nearby-toggle' data-map-control='nearby' aria-pressed='true'>Hide nearby</button>\n";
+			echo "<label class='map-nearby-range' title='XY distance from focused spawn (static DB spawn points)'>";
+			echo "Nearby dist <input type='range' min='" . (int)$nearby_min . "' max='" . (int)$nearby_max
+				. "' step='5' value='" . (int)$nearby_default . "' data-map-control='nearby-range'>";
+			echo " <span data-map-control='nearby-range-value'>" . (int)$nearby_default . "</span>";
+			echo " <span class='map-nearby-range-count' data-map-control='nearby-range-count'></span></label>\n";
+			echo "<span class='map-nearby-focus-inline'>Focus: <strong data-map-control='focus-label'>…</strong> ";
+			echo "<a data-map-control='focus-open' href='#'>Open NPC</a></span>\n";
+			echo "<span class='map-nearby-nav-inline'>";
+			echo "<button type='button' data-map-control='nearby-prev' title='Previous nearby NPC'>&lt;</button> ";
+			echo "<span data-map-control='nearby-status'>0 / 0</span> ";
+			echo "<button type='button' data-map-control='nearby-next' title='Next nearby NPC'>&gt;</button>";
+			echo "</span>\n";
 		}
 		echo "<label data-map-control-wrap='z-fade' class='map-z-fade' title='Off-level opacity: 0 / 5 / 10 / 15 / 20 / 50 / off'>";
 		echo "Z fade <input type='range' min='0' max='6' step='1' value='" . (int)$z_fade_step . "' data-map-control='z-fade'>";
@@ -214,6 +508,9 @@ if (!function_exists('render_interactive_map')) {
 		$hint .= ' Z fade steps off-level opacity: 0 / 5 / 10 / 15 / 20 / 50 / off.';
 		if ($has_paths) {
 			$hint .= ' Paths draws NPC grid routes and roam boxes; All zone paths loads every pathgrid in the zone.';
+		}
+		if ($has_nearby) {
+			$hint .= ' Nearby starts on: use Nearby dist to filter cyan rings; hover a ring for its name; prev/next or click to cycle focus in-place. Open NPC (or Ctrl-click a ring) loads the full page.';
 		}
 		echo "<p class='map-hint'>" . htmlspecialchars($hint) . "</p>\n";
 		echo "</div>\n";
@@ -345,7 +642,255 @@ if (!function_exists('fetch_zone_succor_spawn')) {
 			'y' => (float)$zone_row['safe_y'],
 			'z' => isset($zone_row['safe_z']) ? (float)$zone_row['safe_z'] : 0,
 			'label' => 'Succor',
+			'kind' => 'focus',
 		));
+	}
+}
+
+if (!function_exists('map_enrich_focus_points')) {
+	/**
+	 * Tag focus spawn rings with npc_id / url / kind=focus for the page NPC.
+	 */
+	function map_enrich_focus_points($points, $npc_id, $zone_short, $prefer_quest = false)
+	{
+		$npc_id = (int)$npc_id;
+		$url = $npc_id > 0 ? map_npc_page_url($npc_id, $zone_short, $prefer_quest) : '';
+		$out = array();
+		foreach ((array)$points as $pt) {
+			if (!is_array($pt)) {
+				continue;
+			}
+			$pt['npc_id'] = $npc_id;
+			if ($url !== '') {
+				$pt['url'] = $url;
+			}
+			if (empty($pt['kind'])) {
+				$pt['kind'] = 'focus';
+			}
+			$out[] = $pt;
+		}
+		return $out;
+	}
+}
+
+if (!function_exists('map_with_nearby_options')) {
+	/**
+	 * Merge nearby_points (fetched at max slider range) into render_interactive_map $options.
+	 */
+	function map_with_nearby_options($zone_short, $anchor_points, $options = array(), $exclude_npc_ids = array())
+	{
+		global $SpawngroupAroundRange, $root_url;
+
+		$exclude = array();
+		foreach ((array)$exclude_npc_ids as $eid) {
+			$eid = (int)$eid;
+			if ($eid > 0) {
+				$exclude[] = $eid;
+			}
+		}
+		foreach ((array)$anchor_points as $pt) {
+			if (is_array($pt) && !empty($pt['npc_id'])) {
+				$exclude[] = (int)$pt['npc_id'];
+			}
+		}
+		$exclude = array_values(array_unique($exclude));
+		$nearby = fetch_nearby_npc_spawns($zone_short, $anchor_points, 500, $exclude, 200);
+		$options['nearby_points'] = $nearby;
+		$options['nearby_min_range'] = 0;
+		$options['nearby_max_range'] = 500;
+		$options['nearby_default_range'] = isset($SpawngroupAroundRange)
+			? (int)$SpawngroupAroundRange : 100;
+		$options['zone_short'] = preg_replace('/[^a-zA-Z0-9_]/', '', (string)$zone_short);
+		if (empty($options['map_focus_url'])) {
+			$options['map_focus_url'] = $root_url . 'map_focus.php';
+		}
+		return $options;
+	}
+}
+
+if (!function_exists('build_npc_map_focus_payload')) {
+	/**
+	 * JSON-ready map focus payload for one NPC in a zone (spawns, paths, nearby).
+	 *
+	 * @return array{ok:bool,npc_id:int,zone:string,label:string,url:string,spawnPoints:array,pathPoints:array|object,roamBoxes:array,nearbyPoints:array,showPaths:bool}
+	 */
+	function build_npc_map_focus_payload($npc_id, $zone_short, $all_zone_paths = false, $prefer_quest = false)
+	{
+		global $root_url;
+
+		$npc_id = (int)$npc_id;
+		$zone_short = preg_replace('/[^a-zA-Z0-9_]/', '', (string)$zone_short);
+		if ($npc_id <= 0 || $zone_short === '') {
+			return array('ok' => false, 'error' => 'invalid_params');
+		}
+
+		$mapInfo = fetch_npc_display_map_spawns($npc_id, $zone_short);
+		$points = map_enrich_focus_points($mapInfo['points'], $npc_id, $zone_short, $prefer_quest);
+		if (count($points) === 0) {
+			return array('ok' => false, 'error' => 'no_spawns', 'npc_id' => $npc_id, 'zone' => $zone_short);
+		}
+
+		$pathing = fetch_npc_map_pathing($npc_id, $zone_short, $all_zone_paths);
+		$nearby = fetch_nearby_npc_spawns($zone_short, $points, 500, array($npc_id), 200);
+
+		$label = '';
+		$name = GetFieldByQuery('name', 'SELECT name FROM npc_types WHERE id=' . $npc_id);
+		if ($name) {
+			$label = function_exists('ReadableNpcName') ? ReadableNpcName($name) : str_replace('_', ' ', $name);
+		} else {
+			$label = 'NPC ' . $npc_id;
+		}
+
+		$pathPoints = $pathing['pathPoints'];
+		if (!is_array($pathPoints) || count($pathPoints) === 0) {
+			$pathPoints = new stdClass();
+		}
+		$showPaths = (is_array($pathing['pathPoints']) && count($pathing['pathPoints']) > 0)
+			|| (is_array($pathing['roamBoxes']) && count($pathing['roamBoxes']) > 0);
+
+		$safe_spawns = array();
+		foreach ($points as $pt) {
+			$e = map_sanitize_spawn_point($pt);
+			if ($e !== null) {
+				$safe_spawns[] = $e;
+			}
+		}
+		$safe_nearby = array();
+		foreach ($nearby as $pt) {
+			$e = map_sanitize_spawn_point($pt);
+			if ($e !== null) {
+				$safe_nearby[] = $e;
+			}
+		}
+
+		return array(
+			'ok' => true,
+			'npc_id' => $npc_id,
+			'zone' => $zone_short,
+			'label' => $label,
+			'url' => map_npc_page_url($npc_id, $zone_short, $prefer_quest),
+			'spawnPoints' => $safe_spawns,
+			'pathPoints' => $pathPoints,
+			'roamBoxes' => $pathing['roamBoxes'],
+			'nearbyPoints' => $safe_nearby,
+			'showPaths' => $showPaths,
+		);
+	}
+}
+
+if (!function_exists('fetch_spawngroup_map_bundle')) {
+	/**
+	 * Spawn2 points + roam + pathgrids for a spawngroup page map.
+	 *
+	 * @return array|null {
+	 *   sgname, zone_short, zone_long, points, roamBoxes, pathPoints, member_npc_ids
+	 * }
+	 */
+	function fetch_spawngroup_map_bundle($sg_id)
+	{
+		global $db, $tbspawngroup, $tbspawn2, $tbzones, $tbspawnentry;
+
+		$sg_id = (int)$sg_id;
+		if ($sg_id <= 0) {
+			return null;
+		}
+
+		$filter = function_exists('gatefilter') ? gatefilter(array($tbspawn2)) : '';
+		$query = "SELECT $tbspawngroup.name AS sgname,
+				$tbspawngroup.min_x, $tbspawngroup.max_x, $tbspawngroup.min_y, $tbspawngroup.max_y,
+				$tbspawn2.x, $tbspawn2.y, $tbspawn2.z, $tbspawn2.pathgrid,
+				$tbzones.long_name AS zone_long, $tbzones.short_name AS zone_short
+			FROM $tbspawngroup
+			JOIN $tbspawn2 ON $tbspawn2.spawngroupID = $tbspawngroup.id
+			JOIN $tbzones ON $tbzones.short_name = $tbspawn2.zone
+			WHERE $tbspawngroup.id = $sg_id
+			$filter
+			ORDER BY $tbspawn2.id
+			LIMIT 256";
+		$result = mysqli_query($db, $query);
+		if (!$result || mysqli_num_rows($result) === 0) {
+			if ($result) {
+				mysqli_free_result($result);
+			}
+			return null;
+		}
+
+		$sgname = '';
+		$zone_short = '';
+		$zone_long = '';
+		$points = array();
+		$grid_ids = array();
+		$roam = array();
+		$roam_seen = false;
+		while ($row = mysqli_fetch_assoc($result)) {
+			if ($sgname === '') {
+				$sgname = (string)$row['sgname'];
+				$zone_short = (string)$row['zone_short'];
+				$zone_long = (string)$row['zone_long'];
+			}
+			$pt = array(
+				'x' => (float)$row['x'],
+				'y' => (float)$row['y'],
+				'z' => (float)$row['z'],
+				'kind' => 'focus',
+			);
+			if (count($points) === 0 && $sgname !== '') {
+				$pt['label'] = $sgname;
+			}
+			$points[] = $pt;
+			$pg = (int)$row['pathgrid'];
+			if ($pg > 0) {
+				$grid_ids[$pg] = $pg;
+			}
+			if (!$roam_seen) {
+				$min_x = (float)$row['min_x'];
+				$max_x = (float)$row['max_x'];
+				$min_y = (float)$row['min_y'];
+				$max_y = (float)$row['max_y'];
+				if ($min_x != 0 || $max_x != 0 || $min_y != 0 || $max_y != 0) {
+					$roam[] = array(
+						'min_x' => $min_x,
+						'max_x' => $max_x,
+						'min_y' => $min_y,
+						'max_y' => $max_y,
+					);
+				}
+				$roam_seen = true;
+			}
+		}
+		mysqli_free_result($result);
+
+		$member_ids = array();
+		$mfilter = function_exists('gatefilter') ? gatefilter(array($tbspawnentry)) : '';
+		$mres = mysqli_query($db, "SELECT $tbspawnentry.npcID AS npc_id
+			FROM $tbspawnentry
+			WHERE $tbspawnentry.spawngroupID = $sg_id
+			$mfilter
+			LIMIT 256");
+		if ($mres) {
+			while ($mrow = mysqli_fetch_assoc($mres)) {
+				$nid = (int)$mrow['npc_id'];
+				if ($nid > 0) {
+					$member_ids[] = $nid;
+				}
+			}
+			mysqli_free_result($mres);
+		}
+
+		$pathPoints = array();
+		if (count($grid_ids) > 0 && $zone_short !== '') {
+			$pathPoints = fetch_grid_path_points(map_zone_id_number($zone_short), array_values($grid_ids));
+		}
+
+		return array(
+			'sgname' => $sgname,
+			'zone_short' => $zone_short,
+			'zone_long' => $zone_long,
+			'points' => $points,
+			'roamBoxes' => $roam,
+			'pathPoints' => $pathPoints,
+			'member_npc_ids' => $member_ids,
+		);
 	}
 }
 
@@ -547,23 +1092,202 @@ if (!function_exists('fetch_zone_map_paths')) {
 	}
 }
 
+if (!function_exists('fetch_npc_quest_move_dests')) {
+	/**
+	 * Literal quest_move_to destinations for an NPC in a zone.
+	 * @return array list of {x,y,z,choose_group,timer_name}
+	 */
+	function fetch_npc_quest_move_dests($npc_id, $zone_short)
+	{
+		global $db, $tbquestmoveto;
+
+		$npc_id = (int)$npc_id;
+		$zone_short = preg_replace('/[^a-zA-Z0-9_]/', '', (string)$zone_short);
+		if ($npc_id <= 0 || $zone_short === '' || empty($tbquestmoveto)) {
+			return array();
+		}
+		$res = @mysqli_query($db, "SHOW TABLES LIKE '" . addslashes($tbquestmoveto) . "'");
+		if (!$res || mysqli_num_rows($res) === 0) {
+			if ($res) {
+				mysqli_free_result($res);
+			}
+			return array();
+		}
+		mysqli_free_result($res);
+
+		$query = "SELECT x, y, z, choose_group, timer_name
+			FROM $tbquestmoveto
+			WHERE npc_id = $npc_id
+			AND zone_short = '" . addslashes($zone_short) . "'
+			ORDER BY choose_group, id
+			LIMIT 256";
+		$result = mysqli_query($db, $query);
+		if (!$result) {
+			return array();
+		}
+		$dests = array();
+		while ($row = mysqli_fetch_assoc($result)) {
+			$dests[] = array(
+				'x' => (float)$row['x'],
+				'y' => (float)$row['y'],
+				'z' => (float)$row['z'],
+				'choose_group' => (int)$row['choose_group'],
+				'timer_name' => (string)$row['timer_name'],
+			);
+		}
+		mysqli_free_result($result);
+		return $dests;
+	}
+}
+
+if (!function_exists('fetch_npc_quest_move_paths')) {
+	/**
+	 * Polylines from this NPC's spawn points to each quest_move_to destination.
+	 * Keys: qmove:{npc}:{n}
+	 * @return array map of pathId => list of {x,y}
+	 */
+	function fetch_npc_quest_move_paths($npc_id, $zone_short)
+	{
+		$npc_id = (int)$npc_id;
+		$dests = fetch_npc_quest_move_dests($npc_id, $zone_short);
+		if (count($dests) === 0) {
+			return array();
+		}
+		$mapInfo = fetch_npc_display_map_spawns($npc_id, $zone_short);
+		$spawns = $mapInfo['points'];
+		if (count($spawns) === 0) {
+			// Dest-only markers as single-point "paths" so the map still shows movement targets.
+			$paths = array();
+			foreach ($dests as $i => $d) {
+				$paths['qmove:' . $npc_id . ':' . $i] = array(
+					array('x' => $d['x'], 'y' => $d['y']),
+				);
+			}
+			return $paths;
+		}
+		$paths = array();
+		$n = 0;
+		foreach ($spawns as $sp) {
+			foreach ($dests as $d) {
+				$paths['qmove:' . $npc_id . ':' . $n] = array(
+					array('x' => (float)$sp['x'], 'y' => (float)$sp['y']),
+					array('x' => $d['x'], 'y' => $d['y']),
+				);
+				$n++;
+			}
+		}
+		return $paths;
+	}
+}
+
+if (!function_exists('fetch_npc_event_cosspawn_points')) {
+	/**
+	 * Co-spawn map points for NPCs sharing a trade/event source with $npc_id.
+	 * Includes this NPC and siblings; labels use ReadableNpcName when available.
+	 * @return array list of {x,y,z,label,npc_id,url,kind=cosspawn|focus}
+	 */
+	function fetch_npc_event_cosspawn_points($npc_id, $zone_short)
+	{
+		global $db, $tbquestspawn;
+
+		$npc_id = (int)$npc_id;
+		$zone_short = preg_replace('/[^a-zA-Z0-9_]/', '', (string)$zone_short);
+		if ($npc_id <= 0 || $zone_short === '' || empty($tbquestspawn)) {
+			return array();
+		}
+		$res = @mysqli_query($db, "SHOW TABLES LIKE '" . addslashes($tbquestspawn) . "'");
+		if (!$res || mysqli_num_rows($res) === 0) {
+			if ($res) {
+				mysqli_free_result($res);
+			}
+			return array();
+		}
+		mysqli_free_result($res);
+
+		$escZone = addslashes($zone_short);
+		$srcRes = mysqli_query($db, "SELECT DISTINCT source_npc_id FROM $tbquestspawn
+			WHERE npc_id=$npc_id AND zone_short='$escZone' AND source_npc_id > 0 LIMIT 20");
+		if (!$srcRes || mysqli_num_rows($srcRes) === 0) {
+			if ($srcRes) {
+				mysqli_free_result($srcRes);
+			}
+			return array();
+		}
+		$sources = array();
+		while ($row = mysqli_fetch_assoc($srcRes)) {
+			$sources[] = (int)$row['source_npc_id'];
+		}
+		mysqli_free_result($srcRes);
+		if (count($sources) === 0) {
+			return array();
+		}
+		$srcList = implode(',', $sources);
+		$query = "SELECT npc_id, x, y, z FROM $tbquestspawn
+			WHERE zone_short='$escZone' AND source_npc_id IN ($srcList)
+			ORDER BY npc_id, id LIMIT 256";
+		$result = mysqli_query($db, $query);
+		if (!$result) {
+			return array();
+		}
+		$points = array();
+		$seen = array();
+		while ($row = mysqli_fetch_assoc($result)) {
+			$key = $row['npc_id'] . '|' . $row['x'] . '|' . $row['y'] . '|' . $row['z'];
+			if (isset($seen[$key])) {
+				continue;
+			}
+			$seen[$key] = true;
+			$nid = (int)$row['npc_id'];
+			$label = '';
+			if (function_exists('ReadableNpcName')) {
+				$name = GetFieldByQuery('name', "SELECT name FROM npc_types WHERE id=$nid");
+				$label = $name ? ReadableNpcName($name) : ('NPC ' . $nid);
+			} else {
+				$label = 'NPC ' . $nid;
+			}
+			$kind = ($nid === $npc_id) ? 'focus' : 'cosspawn';
+			$points[] = array(
+				'x' => (float)$row['x'],
+				'y' => (float)$row['y'],
+				'z' => (float)$row['z'],
+				'label' => $label,
+				'npc_id' => $nid,
+				'url' => map_npc_page_url($nid, $zone_short, true),
+				'kind' => $kind,
+			);
+		}
+		mysqli_free_result($result);
+		return $points;
+	}
+}
+
 if (!function_exists('fetch_npc_map_pathing')) {
 	/**
 	 * Paths + roam for an NPC map; optionally expand paths to all zone grids.
+	 * Merges spawn2 pathgrids with quest move_to polylines.
 	 * @return array{pathPoints: array, roamBoxes: array, allPaths: bool}
 	 */
 	function fetch_npc_map_pathing($npc_id, $zone_short, $all_zone_paths = false)
 	{
 		$roam = fetch_npc_map_roam_boxes($npc_id, $zone_short);
+		$scriptPaths = fetch_npc_quest_move_paths($npc_id, $zone_short);
 		if ($all_zone_paths) {
+			$paths = fetch_zone_map_paths($zone_short);
+			foreach ($scriptPaths as $k => $pts) {
+				$paths[$k] = $pts;
+			}
 			return array(
-				'pathPoints' => fetch_zone_map_paths($zone_short),
+				'pathPoints' => $paths,
 				'roamBoxes' => $roam,
 				'allPaths' => true,
 			);
 		}
+		$paths = fetch_npc_map_paths($npc_id, $zone_short);
+		foreach ($scriptPaths as $k => $pts) {
+			$paths[$k] = $pts;
+		}
 		return array(
-			'pathPoints' => fetch_npc_map_paths($npc_id, $zone_short),
+			'pathPoints' => $paths,
 			'roamBoxes' => $roam,
 			'allPaths' => false,
 		);
