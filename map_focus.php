@@ -7,7 +7,10 @@ include('./includes/constantes.php');
 include('./includes/config.php');
 include($includes_dir . 'functions.php');
 include($includes_dir . 'mysql.php');
-include($includes_dir . 'quest_helpers.php');
+// Quest helpers are optional: focus cycling works without them; quest spawn URLs soft-gate.
+if (is_file($includes_dir . 'quest_helpers.php')) {
+	include($includes_dir . 'quest_helpers.php');
+}
 include($includes_dir . 'map_helpers.php');
 
 header('Content-Type: application/json; charset=utf-8');

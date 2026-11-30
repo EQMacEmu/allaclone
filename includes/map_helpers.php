@@ -633,13 +633,32 @@ if (!function_exists('render_interactive_map')) {
 
 		echo "<div class='interactive-map-wrap'>\n";
 		echo "<div id='" . htmlspecialchars($controls_id, ENT_QUOTES) . "' class='map-controls'>\n";
-		echo "<label>Line weight <input type='range' min='1' max='6' value='2' data-map-control='line-weight'></label>\n";
-		if (count($safe_points) > 0) {
-			echo "<label><input type='checkbox' data-map-control='animate'> Animate spawns</label>\n";
-		}
+		echo "<span class='map-zoom-controls' role='group' aria-label='Zoom'>";
+		echo "<button type='button' data-map-control='zoom-out' title='Zoom out'>−</button>";
+		echo "<button type='button' data-map-control='zoom-in' title='Zoom in'>+</button>";
+		echo "</span>\n";
 		// Paths control stays available when focus cycling can load pathgrids dynamically.
 		if ($has_paths || ($can_cycle_focus && $has_nearby)) {
 			echo "<label><input type='checkbox' data-map-control='paths'" . ($has_paths ? ' checked' : '') . "> Paths</label>\n";
+		}
+		if ($has_nearby) {
+			echo "<button type='button' class='map-nearby-toggle' data-map-control='nearby' aria-pressed='true'>Hide nearby</button>\n";
+			echo "<span class='map-nearby-focus-inline'>Selected: <strong data-map-control='focus-label'>…</strong> ";
+			echo "<a data-map-control='focus-open' href='#'>Open NPC</a></span>\n";
+		}
+		echo "<label data-map-control-wrap='z-floor' class='map-z-floor' hidden>Floor ";
+		echo "<button type='button' data-map-control='z-prev' title='Previous floor'>&lt;</button> ";
+		echo "<select data-map-control='z-focus'></select> ";
+		echo "<button type='button' data-map-control='z-next' title='Next floor'>&gt;</button>";
+		echo "</label>\n";
+		echo "<button type='button' data-map-control='reset'>Reset view</button>\n";
+
+		echo "<details class='map-controls-more'>\n";
+		echo "<summary>More</summary>\n";
+		echo "<div class='map-controls-more-body'>\n";
+		echo "<label>Line weight <input type='range' min='1' max='6' value='2' data-map-control='line-weight'></label>\n";
+		if (count($safe_points) > 0) {
+			echo "<label><input type='checkbox' data-map-control='animate'> Animate spawns</label>\n";
 		}
 		$all_paths_url = isset($options['all_paths_url']) ? (string)$options['all_paths_url'] : '';
 		$npc_paths_url = isset($options['npc_paths_url']) ? (string)$options['npc_paths_url'] : '';
@@ -652,25 +671,17 @@ if (!function_exists('render_interactive_map')) {
 				. htmlspecialchars($toggle_label) . "</label>\n";
 		}
 		if ($has_nearby) {
-			echo "<button type='button' class='map-nearby-toggle' data-map-control='nearby' aria-pressed='true'>Hide nearby</button>\n";
 			echo "<label class='map-nearby-range' title='XY distance from page spawn (static DB spawn points)'>";
 			echo "Nearby dist <input type='range' min='" . (int)$nearby_min . "' max='" . (int)$nearby_max
 				. "' step='5' value='" . (int)$nearby_default . "' data-map-control='nearby-range'>";
 			echo " <span data-map-control='nearby-range-value'>" . (int)$nearby_default . "</span>";
 			echo " <span class='map-nearby-range-count' data-map-control='nearby-range-count'></span></label>\n";
-			echo "<span class='map-nearby-focus-inline'>Selected: <strong data-map-control='focus-label'>…</strong> ";
-			echo "<a data-map-control='focus-open' href='#'>Open NPC</a></span>\n";
 			echo "<label class='map-agro-circles' title='Draw agro (red) and assist (yellow) radius for the selected NPC'>";
 			echo "<input type='checkbox' data-map-control='agro-circles'> Agro circles</label>\n";
 		}
 		echo "<label data-map-control-wrap='z-fade' class='map-z-fade' title='Off-level opacity: 0 / 5 / 10 / 15 / 20 / 50 / off'>";
 		echo "Z fade <input type='range' min='0' max='6' step='1' value='" . (int)$z_fade_step . "' data-map-control='z-fade'>";
 		echo " <span data-map-control='z-fade-value'>off</span></label>\n";
-		echo "<label data-map-control-wrap='z-floor' class='map-z-floor' hidden>Floor ";
-		echo "<button type='button' data-map-control='z-prev' title='Previous floor'>&lt;</button> ";
-		echo "<select data-map-control='z-focus'></select> ";
-		echo "<button type='button' data-map-control='z-next' title='Next floor'>&gt;</button>";
-		echo "</label>\n";
 
 		// _1 files in Brewall packs hold the place-name labels; they start hidden to keep the map readable.
 		foreach ($layers as $layer) {
@@ -686,18 +697,19 @@ if (!function_exists('render_interactive_map')) {
 			}
 			echo "<label><input type='checkbox' data-map-layer='" . htmlspecialchars($layer['key'], ENT_QUOTES) . "'$checked> " . htmlspecialchars($label) . "</label>\n";
 		}
-		echo "<button type='button' data-map-control='reset'>Reset view</button>\n";
+		echo "</div>\n";
+		echo "</details>\n";
 
 		echo "</div>\n";
 		echo "<div id='" . htmlspecialchars($container_id, ENT_QUOTES) . "' class='konva-container' role='img' aria-label='Zone map' tabindex='0'></div>\n";
-		$hint = 'Drag to pan. Click the map, then scroll to zoom (or hold Ctrl and scroll). The readout shows /loc coordinates (Y, X).';
+		$hint = 'Drag to pan. Use +/−, pinch, or click the map then scroll to zoom (Ctrl+scroll also works). The readout shows /loc coordinates (Y, X).';
 		$hint .= ' Use Floor to step through Brewall map levels; click a spawn ring to focus that height.';
-		$hint .= ' Z fade steps off-level opacity: 0 / 5 / 10 / 15 / 20 / 50 / off.';
+		$hint .= ' Open More for line weight, layers, Z fade, and advanced filters.';
 		if ($has_paths) {
-			$hint .= ' Paths draws NPC grid routes and roam boxes; All zone paths loads every pathgrid in the zone.';
+			$hint .= ' Paths draws NPC grid routes and roam boxes; All zone paths (under More) loads every pathgrid in the zone.';
 		}
 		if ($has_nearby) {
-			$hint .= ' Nearby starts on: use Nearby dist to filter cyan rings; click a ring to select it on the map; Agro circles draws radii for the selection and recolors assist-linked neighbors. Open NPC (or Ctrl-click a ring) loads the full page.';
+			$hint .= ' Nearby starts on: use Nearby dist under More to filter cyan rings; click a ring to select it on the map; Agro circles draws radii for the selection and recolors assist-linked neighbors. Open NPC (or Ctrl-click a ring) loads the full page.';
 		}
 		echo "<p class='map-hint'>" . htmlspecialchars($hint) . "</p>\n";
 		echo "</div>\n";

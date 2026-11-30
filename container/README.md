@@ -108,22 +108,6 @@ Edit application files in the surrounding checkout, then deploy them:
 ./maintenance update-allaclone
 ```
 
-When Cursor edits live under `C:\TAKP\allaclone` but Compose mounts this WSL tree
-(`/home/brossdh/allaclone`), sync and deploy in one step:
-
-```powershell
-# From Windows PowerShell
-.\container\sync-from-takp.ps1
-```
-
-```sh
-# Or from WSL
-./sync-from-takp.sh
-```
-
-That rsyncs `/mnt/c/TAKP/allaclone` into the WSL checkout (excluding `container/`
-and `.git/`), then runs `update-allaclone`.
-
 This exports tracked working files, including your edits. Use `git add` for new files
 before deploying. Dotfiles, `container/` and CLI tools are excluded from the web
 export. To get upstream changes first, run `git -C .. pull --ff-only`.

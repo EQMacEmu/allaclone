@@ -2,7 +2,7 @@
  * Allaclone Brewall map viewer (Konva).
  * Map-file coords are Brewall model space: canvas = (-spawn2.x, -spawn2.y).
  * Mouseover /loc: X = -canvasX, Y = -canvasY.
- * Z-fade mirrors Zeal ZoneMap autofade: opacity vs focus Z (spawn/succor).
+ * Z-fade reduces off-level opacity relative to focus Z (spawn / succor height).
  */
 (function (global) {
   'use strict';
@@ -11,7 +11,7 @@
   var MAX_SCALE = 8;
   // Smallest area (map units) framed around spawn points so a lone spawn keeps surrounding context.
   var MIN_SPAWN_FRAME = 600;
-  // Match Zeal ZoneMap defaults (kDefaultZLevelHeightScale / MapFadedZLevelAlpha).
+  // Z band height (map units) and default faded opacity for off-level geometry.
   var Z_HEIGHT_SCALE = 10;
   // Stepped off-level opacity % (null = off). Dense in the useful 0–20 band.
   var Z_FADE_STEPS = [0, 5, 10, 15, 20, 50, null];
@@ -26,7 +26,7 @@
   var SPAWN_MIN_SCREEN_PX = 12;
   var SPAWN_MAX_SCREEN_PX = 30;
   var INVALID_LEVEL_ID = -128;
-  // Brewall mapping-standards colors → level ids (Zeal maps_to_cpp.py).
+  // Brewall mapping-standards colors → discrete floor / level ids.
   var BREWALL_LEVEL_LUT = {
     '255,168,102': 6,
     '204,102,0': 5,
@@ -119,7 +119,7 @@
     return Math.sqrt(dx * dx + dy * dy);
   }
 
-  /** Zeal/Server offline assist faction gate (no amiably cross-faction). */
+  /** Assist link: same npc_faction_id, or shared primary faction when neither ignores assist. */
   function assistFactionCompatible(a, b) {
     if (!a || !b) return false;
     var af = Number(a.npc_faction_id) || 0;
@@ -179,7 +179,7 @@
     return pct == null ? 'off' : pct + '%';
   }
 
-  /** Zeal render_get_line_color_and_opacity autofade: distance of focusZ to [z0,z1]. */
+  /** Opacity from distance of focusZ to the line's [z0, z1] band. */
   function lineOpacity(z0, z1, focusZ, scale, faded) {
     if (!hasFiniteZ(focusZ) || !hasFiniteZ(z0) || !hasFiniteZ(z1)) return 1;
     var lineMax = Math.max(z0, z1);
@@ -477,12 +477,44 @@
       self._zoomAt({ x: e.clientX - rect.left, y: e.clientY - rect.top }, e.deltaY > 0 ? 0.9 : 1.1);
     }, { passive: false });
 
+    // Pinch-to-zoom (two-finger) for touch devices.
+    this._pinchDist = 0;
+    this.container.addEventListener('touchstart', function (e) {
+      if (e.touches.length === 2) {
+        self._setWheelActive(true);
+        self._pinchDist = touchDistance(e.touches[0], e.touches[1]);
+      }
+    }, { passive: true });
+    this.container.addEventListener('touchmove', function (e) {
+      if (e.touches.length !== 2 || !(self._pinchDist > 0)) return;
+      e.preventDefault();
+      var dist = touchDistance(e.touches[0], e.touches[1]);
+      if (!(dist > 0) || !(self._pinchDist > 0)) return;
+      var factor = dist / self._pinchDist;
+      self._pinchDist = dist;
+      var rect = self.container.getBoundingClientRect();
+      var mid = {
+        x: ((e.touches[0].clientX + e.touches[1].clientX) / 2) - rect.left,
+        y: ((e.touches[0].clientY + e.touches[1].clientY) / 2) - rect.top
+      };
+      self._zoomAt(mid, factor);
+    }, { passive: false });
+    this.container.addEventListener('touchend', function (e) {
+      if (e.touches.length < 2) self._pinchDist = 0;
+    }, { passive: true });
+
     var resizeTimer = null;
     global.addEventListener('resize', function () {
       clearTimeout(resizeTimer);
       resizeTimer = setTimeout(function () { self._resize(); }, 100);
     });
   };
+
+  function touchDistance(a, b) {
+    var dx = a.clientX - b.clientX;
+    var dy = a.clientY - b.clientY;
+    return Math.sqrt(dx * dx + dy * dy);
+  }
 
   AllacloneMap.prototype._setWheelActive = function (active) {
     this.wheelActive = active;
@@ -503,6 +535,15 @@
     });
     this._syncSpawnScreenScale(1);
     this.stage.batchDraw();
+  };
+
+  /** Zoom toward the center of the map container (for +/- buttons). */
+  AllacloneMap.prototype._zoomCenter = function (factor) {
+    if (!this.stage || !this.container) return;
+    this._zoomAt({
+      x: this.container.clientWidth / 2,
+      y: this.container.clientHeight / 2
+    }, factor);
   };
 
   AllacloneMap.prototype._resize = function () {
@@ -635,6 +676,21 @@
     if (reset) {
       reset.addEventListener('click', function () {
         self._fitView();
+      });
+    }
+
+    var zoomIn = root.querySelector('[data-map-control="zoom-in"]');
+    if (zoomIn) {
+      zoomIn.addEventListener('click', function () {
+        self._setWheelActive(true);
+        self._zoomCenter(1.2);
+      });
+    }
+    var zoomOut = root.querySelector('[data-map-control="zoom-out"]');
+    if (zoomOut) {
+      zoomOut.addEventListener('click', function () {
+        self._setWheelActive(true);
+        self._zoomCenter(1 / 1.2);
       });
     }
 
@@ -1464,7 +1520,7 @@
   AllacloneMap.prototype._lineFadeOpacity = function (z0, z1, levelId, midX, midY) {
     var focusZ = this.focusZ;
     var faded = this._zFadedAlpha();
-    // Discrete Brewall floor (Zeal set_level mode).
+    // Discrete Brewall floor selection (one level fully opaque, others faded).
     if (this.focusLevelId != null) {
       if (levelId === INVALID_LEVEL_ID) {
         return this._unleveledFadeOpacity(z0, z1, midX, midY);

@@ -3952,6 +3952,47 @@ table#resists-table th,
   gap: 6px;
   white-space: nowrap;
 }
+.map-zoom-controls {
+  display: inline-flex;
+  gap: 4px;
+}
+.map-zoom-controls button {
+  min-width: 1.8rem;
+  font-weight: 700;
+  font-size: 16px;
+  line-height: 1.2;
+}
+.map-controls-more {
+  flex: 1 1 100%;
+  margin: 0;
+  border: none;
+  padding: 0;
+}
+.map-controls-more > summary {
+  cursor: pointer;
+  font-weight: 700;
+  list-style: none;
+  display: inline-block;
+  padding: 3px 10px;
+  border: 1px solid #888;
+  background: #fff;
+  user-select: none;
+}
+.map-controls-more > summary::-webkit-details-marker {
+  display: none;
+}
+.map-controls-more[open] > summary {
+  background: #e8e8e8;
+}
+.map-controls-more-body {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 18px;
+  align-items: center;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid #ccc;
+}
 .map-controls .map-z-floor {
   gap: 4px;
 }
