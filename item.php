@@ -14,10 +14,8 @@ include($includes_dir . 'functions.php');
 include($includes_dir . 'quest_helpers.php');
 include($includes_dir . 'map_helpers.php');
 
-$id   = (isset($_GET['id']) ? addslashes($_GET['id']) : '');
-$name = (isset($_GET['name']) ? addslashes($_GET['name']) : '');
-
-$ItemRow = GetItemRow($id);
+$ItemRow = GetItemRow($_GET['id'] ?? '', $_GET['name'] ?? '');
+$id = $ItemRow["id"];
 $name = $ItemRow["Name"];
 
 /** Here the following stands :
@@ -104,7 +102,7 @@ if (mysqli_num_rows($result) > 0) {
   $TradeskillResults .= "<h3>Used in:</h3>";
 	$TradeskillResults .= "<ul> ";
 	while ($row = mysqli_fetch_array($result)) {
-		$TradeskillResults .= "<li><a style='display: inline;' href='recipe.php?id=" . $row["id"] . "'>" . str_replace("_", " ", $row["name"]) . "</a> (" . ucfirstwords($dbskills[$row["tradeskill"]]) . ")</li>";
+		$TradeskillResults .= "<li><a style='display: inline;' href='recipe.php?id=" . $row["id"] . "'>" . str_replace("_", " ", $row["name"]) . "</a> (" . ucfirstwords(RecipeSkillName($row["tradeskill"])) . ")</li>";
 	}
 	$TradeskillResults .= "</ul>";
 }
@@ -118,7 +116,7 @@ $TradeskillResults = "";
 if (mysqli_num_rows($result) > 0) {
 	$TradeskillResults .= "<h3>Result of: </h3><ul>";
 	while ($row = mysqli_fetch_array($result)) {
-		$TradeskillResults .= "<li><a style='display: inline;' href='recipe.php?id=" . $row["id"] . "'>" . str_replace("_", " ", $row["name"]) . "</a> (" . $dbskills[$row["tradeskill"]] . ")</li>";
+		$TradeskillResults .= "<li><a style='display: inline;' href='recipe.php?id=" . $row["id"] . "'>" . str_replace("_", " ", $row["name"]) . "</a> (" . RecipeSkillName($row["tradeskill"]) . ")</li>";
 	}
 	$TradeskillResults .= "</ul>";
 }
@@ -230,11 +228,11 @@ if ($ItemFoundInfo) {
 
 				// Calculate drop values
 				$drop_chance = 0;
-				$drop_failure = 0;
+				$drop_failure = 1;
 				if ($drp_min == 0 && $drp_max == 0) {
 					$drop_chance = $drp_chance * $drp_mult;
 					$drop_failure = (1-$drp_chance)**$drp_mult;
-				} else {
+				} elseif ($lde_sum > 0) {
 					$sum_chance = $drp_chance/$lde_sum;
 					if ($lde_sum > 1) {
 						$drops = $drp_max;

@@ -18,7 +18,6 @@ function PrintQueryResults(
 	$ExtraFieldDescription = null,
 	$ExtraSkill = null
 ) {
-	global $dbskills;
 	$ObjectsToShow = mysqli_num_rows($FoundObjects);
 	if ($ObjectsToShow > LimitToUse($MaxObjectsReturned)) {
 		$ObjectsToShow = LimitToUse($MaxObjectsReturned);
@@ -53,7 +52,7 @@ function PrintQueryResults(
 			$PrintString .= " ($id)</a>";
 
 			if ($ExtraField && $ExtraFieldDescription && $ExtraSkill) {
-				$PrintString .= " - " . ucfirstwords(str_replace("_", " ", $dbskills[$row[$ExtraSkill]])) . ", $ExtraFieldDescription " . $row[$ExtraField];
+				$PrintString .= " - " . ucfirstwords(str_replace("_", " ", RecipeSkillName($row[$ExtraSkill]))) . ", $ExtraFieldDescription " . $row[$ExtraField];
 			}
 			echo  $PrintString;
 			echo  "</li>";
@@ -410,18 +409,6 @@ function SelectSpellEffect($name, $selected) {
 	} while (next($dbspelleffects));
 	print "</SELECT>";
 }
-function SelectAugSlot($name, $selected) {
-	print "<SELECT name=\"$name\">";
-	print "<option value='0'>Augment Slot</option>\n";
-	for ($i = 1; $i <= 25; $i++) {
-		print "<option value='" . $i . "'";
-		if ($i == $selected) {
-			print " selected='1'";
-		}
-		print ">slot $i</option>\n";
-	}
-	print "</SELECT>";
-}
 function SelectLevel($name, $maxlevel, $selevel) {
 	print "<SELECT name=\"$name\" class='level-select'>";
 	print "<option value='0'>Level</option>\n";
@@ -434,6 +421,14 @@ function SelectLevel($name, $maxlevel, $selevel) {
 	}
 	print "</SELECT>";
 }
+function RecipeSkillName($skill) {
+	global $dbskills;
+	if ((int)$skill === 75) {
+		return 'No Skill Check';
+	}
+	return $dbskills[$skill] ?? '';
+}
+
 function SelectTradeSkills($name, $selected) {
 	print "<SELECT name=\"$name\">";
 	WriteIt("0", "-", $selected);
@@ -458,77 +453,45 @@ function WriteIt($value, $name, $sel) {
 	}
 	print ">$name</option>\n";
 }
+const ITEM_SEARCH_STATS = [
+	'hp' => 'Hit Points',
+	'mana' => 'Mana',
+	'ac' => 'AC',
+	'aagi' => 'Agility',
+	'acha' => 'Charisma',
+	'adex' => 'Dexterity',
+	'aint' => 'Intelligence',
+	'asta' => 'Stamina',
+	'astr' => 'Strength',
+	'awis' => 'Wisdom',
+	'damage' => 'Damage',
+	'delay' => 'Delay',
+	'ratio' => 'Ratio (Damage / Delay)',
+];
+
 function SelectStats($name, $stat) {
 	print "<select name=\"$name\">\n";
 	print "  <option value=''>Stat</option>\n";
-	WriteIt("hp", "Hit Points", $stat);
-	WriteIt("mana", "Mana", $stat);
-	WriteIt("ac", "AC", $stat);
-	WriteIt("attack", "Attack", $stat);
-	WriteIt("aagi", "Agility", $stat);
-	WriteIt("acha", "Charisma", $stat);
-	WriteIt("adex", "Dexterity", $stat);
-	WriteIt("aint", "Intelligence", $stat);
-	WriteIt("asta", "Stamina", $stat);
-	WriteIt("astr", "Strength", $stat);
-	WriteIt("awis", "Wisdom", $stat);
-	WriteIt("damage", "Damage", $stat);
-	WriteIt("delay", "Delay", $stat);
-	WriteIt("ratio", "Ratio", $stat);
-	WriteIt("haste", "Haste", $stat);
-	WriteIt("regen", "HP Regen", $stat);
-	WriteIt("manaregen", "Mana Regen", $stat);
-	WriteIt("enduranceregen", "Endurance Regen", $stat);
+	foreach (ITEM_SEARCH_STATS as $column => $label) {
+		WriteIt($column, $label, $stat);
+	}
 	print "</select>\n";
 }
-function SelectHeroicStats($name, $stat, $heroic) {
-	print "<select name=\"$name\">\n";
-	print "  <option value=''>H. Stat</option>\n";
-	WriteIt("heroic_agi", "Heroic Agility", $stat);
-	WriteIt("heroic_cha", "Heroic Charisma", $stat);
-	WriteIt("heroic_dex", "Heroic Dexterity", $stat);
-	WriteIt("heroic_int", "Heroic Intelligence", $stat);
-	WriteIt("heroic_sta", "Heroic Stamina", $stat);
-	WriteIt("heroic_str", "Heroic Strength", $stat);
-	WriteIt("heroic_wis", "Heroic Wisdom", $stat);
-	WriteIt("heroic_mr", "Heroic Resist Magic", $heroic);
-	WriteIt("heroic_fr", "Heroic Resist Fire", $heroic);
-	WriteIt("heroic_cr", "Heroic Resist Cold", $heroic);
-	WriteIt("heroic_pr", "Heroic Resist Poison", $heroic);
-	WriteIt("heroic_dr", "Heroic Resist Disease", $heroic);
-	WriteIt("heroic_svcorrup", "Heroic Resist Corruption", $heroic);
-	print "</select>\n";
-}
+
+const ITEM_RESISTS = [
+	'mr' => 'Resist Magic',
+	'fr' => 'Resist Fire',
+	'cr' => 'Resist Cold',
+	'pr' => 'Resist Poison',
+	'dr' => 'Resist Disease',
+];
+
 function SelectResists($name, $resist) {
 	print "<select name=\"$name\">\n";
 	print "  <option value=''>Resists</option>\n";
-	WriteIt("mr", "Resist Magic", $resist);
-	WriteIt("fr", "Resist Fire", $resist);
-	WriteIt("cr", "Resist Cold", $resist);
-	WriteIt("pr", "Resist Poison", $resist);
-	WriteIt("dr", "Resist Disease", $resist);
-	WriteIt("svcorruption", "Resist Corruption", $resist);
-	print "</select>\n";
-}
-function SelectModifiers($name, $mod) {
-	print "<select name=\"$name\">\n";
-	print "  <option value=''>Modifiers</option>\n";
-	WriteIt("avoidance", "Avoidance", $mod);
-	WriteIt("accuracy", "Accuracy", $mod);
-	WriteIt("backstabdmg", "Backstab Damage", $mod);
-	WriteIt("clairvoyance", "Clairvoyance", $mod);
-	WriteIt("combateffects", "Combat Effects", $mod);
-	WriteIt("damageshield", "Damage Shield", $mod);
-	WriteIt("dsmitigation", "Damage Shield Mit", $mod);
-	WriteIt("dotshielding", "DoT Shielding", $mod);
-	WriteIt("extradmgamt", "Extra Damage", $mod);
-	WriteIt("healamt", "Heal Amount", $mod);
-	WriteIt("purity", "Purity", $mod);
-	WriteIt("shielding", "Shielding", $mod);
-	WriteIt("spelldmg", "Spell Damage", $mod);
-	WriteIt("spellshield", "Spell Shielding", $mod);
-	WriteIt("strikethrough", "Strikethrough", $mod);
-	WriteIt("stunresist", "Stun Resist", $mod);
+	foreach (ITEM_RESISTS as $column => $label) {
+		WriteIt($column, $label, $resist);
+	}
 	print "</select>\n";
 }
 function signred($stat) {
@@ -1007,44 +970,36 @@ function getPetFocus($id)
 	return "";
 }
 
-function GetItemRow($id) {
+function GetItemRow($id, $name = '') {
 	global $db, $tbitems, $DiscoveredItemsOnly, $hide_item_id;
-	if ($id != "" && is_numeric($id)) {
-		if ($DiscoveredItemsOnly == true) {
-			$Query = "SELECT * FROM $tbitems, discovered_items WHERE $tbitems.id='" . $id . "' AND discovered_items.item_id=$tbitems.id";
-		} else {
-			$Query = "SELECT * FROM $tbitems WHERE id='" . $id . "'";
-		}
-		foreach ($hide_item_id as $hideme) {
-			$Query .= " AND $tbitems.id != $hideme"; // Block by ID set in config
-		}
-		$QueryResult = mysqli_query($db, $Query) or message_die('item.php', 'MYSQL_QUERY', $Query, mysqli_error($db));
-		if (mysqli_num_rows($QueryResult) == 0) {
-			header("Location: items.php");
-			exit();
-		}
-		$ItemRow = mysqli_fetch_array($QueryResult);
-		$name = $ItemRow["Name"];
-	} elseif ($name != "") {
-		if ($DiscoveredItemsOnly == true) {
-			$Query = "SELECT * FROM $tbitems, discovered_items WHERE $tbitems.name like '$name' AND discovered_items.item_id=$tbitems.id";
-		} else {
-			$Query = "SELECT * FROM $tbitems WHERE name like '$name'";
-		}
-		$QueryResult = mysqli_query($db, $Query) or message_die('item.php', 'MYSQL_QUERY', $query, mysqli_error($db));
-		if (mysqli_num_rows($QueryResult) == 0) {
-			header("Location: items.php?iname=" . $name . "&isearch=true");
-			exit();
-		} else {
-			$ItemRow = mysqli_fetch_array($QueryResult);
-			$id = $ItemRow["id"];
-			$name = $ItemRow["name"];
-		}
+	$redirect = 'items.php';
+	if (is_numeric($id)) {
+		$column = 'id';
+		$value = (string)$id;
+	} elseif (is_string($name) && $name !== '') {
+		$column = 'Name';
+		$value = str_replace('_', ' ', $name);
+		$redirect .= '?iname=' . rawurlencode($name) . '&isearch=true';
 	} else {
-		header("Location: items.php");
+		header("Location: $redirect");
 		exit();
 	}
-	return $ItemRow;
+
+	$value = mysqli_real_escape_string($db, $value);
+	$query = "SELECT $tbitems.* FROM $tbitems WHERE $tbitems.$column = '$value'";
+	if ($DiscoveredItemsOnly) {
+		$query .= " AND EXISTS (SELECT 1 FROM discovered_items WHERE discovered_items.item_id = $tbitems.id)";
+	}
+	foreach ($hide_item_id as $hiddenId) {
+		$query .= " AND $tbitems.id != " . (int)$hiddenId;
+	}
+	$query .= " LIMIT 2";
+	$result = mysqli_query($db, $query) or message_die('item.php', 'MYSQL_QUERY', $query, mysqli_error($db));
+	if (mysqli_num_rows($result) == 1) {
+		return mysqli_fetch_array($result);
+	}
+	header("Location: $redirect");
+	exit();
 }
 
 // Function to build item stats tables
@@ -1071,11 +1026,11 @@ function BuildItemStats($item, $show_name_icon) {
 		array_push($line, "MAGIC ITEM");
 	}
 	$i = 0;
-	if ($item["lore"][$i] == '*') {
+	if (($item["lore"][$i] ?? '') === '*') {
 		$i++;
 		array_push($line, "LORE ITEM");
 	}
-	if ($item["lore"][$i] == '#') {
+	if (($item["lore"][$i] ?? '') === '#') {
 		array_push($line, "ARTIFACT");
 	}
 	if ($item["nodrop"] == 0) {

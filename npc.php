@@ -78,7 +78,8 @@ if ($npc["lastname"] != "") {
 
 print "<div class='secondary-info'>";
 
-print "<p><strong>Race/Body:</strong> " . $dbiracenames[$npc["race"]] . " / " . $dbbodytypes[$npc["bodytype"]] . "</p>";
+$bodyType = $dbbodytypes[$npc["bodytype"]] ?? "Unknown (" . $npc["bodytype"] . ")";
+print "<p><strong>Race/Body:</strong> " . $dbiracenames[$npc["race"]] . " / " . $bodyType . "</p>";
 $greed="";
 if ($npc["class"] == 41) {
 	$greed = " (" . $npc["greed"] . ")";
@@ -176,6 +177,7 @@ function printLootDrop($loottable)
 	$table_chance = $tbl_chance*$tbl_diff;
 	$table_chance = round($tbl_chance * 100, 2);
 	$sum = round($drp_sum * 100, 2);
+	$no_weighted_drops = ($drp_min != 0 || $drp_max != 0) && $drp_sum <= 0;
 	//print "<li>[$lootdrop_id] $name</li>";
 	print "<li>Table ($tbl_min:$tbl_max:$table_chance%) Drop ($drp_min:$drp_max:$sum%)</li>";
 	print "<li><u>";
@@ -198,7 +200,9 @@ function printLootDrop($loottable)
 			print "Has a {$table_chance}% to run.";
 		}
 	}
-	if ($drp_min == 0 && $drp_max == 0) {
+	if ($no_weighted_drops) {
+		print " No entry has a positive drop chance.";
+	} elseif ($drp_min == 0 && $drp_max == 0) {
 		print " Each entry rolls independently.";
 	} else if ($drp_diff == 0) {
 		if ($drp_min == 1) {
@@ -242,10 +246,14 @@ function printLootDrop($loottable)
 			print "<li>";
 			print "<img width='20' heigth='20' src='{$icons_url}item_$icon.gif' />";
 			print "<a href='item.php?id=$item_id' data-item-id='$item_id'>$name</a>";
+			if ($no_weighted_drops) {
+				print "(0%)</li>";
+				continue;
+			}
 			if (($drp_min == 0 && $drp_max == 0) || $drp_mult > 1) {
 				$chance = round($drp_chance * 100, 2);
 			} else {
-				$chance = round($drp_chance / ($sum / 100) * 100, 2);
+				$chance = round($drp_chance / $drp_sum * 100, 2);
 			}
 			if ($drp_mult == 1) {
 				print "($chance%)";
@@ -507,17 +515,13 @@ if ($npc["npc_spells_id"] > 0) {
 	$result = mysqli_query($db, $query) or message_die('npc.php', 'MYSQL_QUERY', $query, mysqli_error($db));
 	if (mysqli_num_rows($result) > 0) {
 		$g = mysqli_fetch_array($result);
-		print "<div class='list-wrapper'>";
-		if ($g["attack_proc"] > 0) {
-			print "<p><strong>This NPC procs:</strong></p>";
-			$spellid = $g["attack_proc"];
-			$chance = $g["proc_chance"];
-			$spell = getspell($spellid);
-			print "<ul>";
-			print_spell($spell, "$chance%");
+		$proc = getspell($g["attack_proc"]);
+		if ($proc) {
+			print "<div class='list-wrapper'>";
+			print "<p><strong>This NPC procs:</strong></p><ul>";
+			print_spell($proc, $g["proc_chance"] . "%");
 			print "</ul>";
 		}
-		print "<p><strong>This NPC casts the following spells:</strong></p>";
 		$in = strval($npc["npc_spells_id"]);
 		if ($g["parent_list"] > 0) {
 			$in .= ",".$g["parent_list"];
@@ -531,24 +535,36 @@ if ($npc["npc_spells_id"] > 0) {
 					AND ($tbnpcspellsentries.max_expansion = -1 OR $tbnpcspellsentries.max_expansion >= $expansion)
 					ORDER BY $tbnpcspellsentries.priority DESC";
 		$result2 = mysqli_query($db, $query) or message_die('npc.php', 'MYSQL_QUERY', $query, mysqli_error($db));
-		if (mysqli_num_rows($result2) > 0) {
-			//print "<p><strong>Listname : </strong>" . ReadableNpcName($g["name"] . "</p>");
-			if (!empty($DebugNpc)) {
-				print " (" . $npc["npc_spells_id"] . ")";
+		$hasCasts = false;
+		while ($row = mysqli_fetch_array($result2)) {
+			$spell = getspell($row["spellid"]);
+			if (!$spell) {
+				continue;
 			}
-			print "<ul>";
-			while ($row = mysqli_fetch_array($result2)) {
-				$spell = getspell($row["spellid"]);
-				$mana = $row["manacost"] > 0 ? $row["manacost"] : $spell["mana"];
-				$recast = $row["recast_delay"] > 0 ? $row["recast_delay"] : round($spell["recast_time"] / 1000, 2);
-				print_spell($spell, "Mana: $mana, Recast: {$recast}s");
-				if (!empty($DebugNpc)) {
-					print " (recast=" . $row["recast_delay"] . ", priority= " . $row["priority"] . ")";
+			if (!$hasCasts) {
+				if (!$proc) {
+					print "<div class='list-wrapper'>";
 				}
-				print "</li>";
+				print "<p><strong>This NPC casts the following spells:</strong></p>";
+				if (!empty($DebugNpc)) {
+					print " (" . $npc["npc_spells_id"] . ")";
+				}
+				print "<ul>";
+				$hasCasts = true;
+			}
+			$mana = $row["manacost"] > 0 ? $row["manacost"] : $spell["mana"];
+			$recast = $row["recast_delay"] > 0 ? $row["recast_delay"] : round($spell["recast_time"] / 1000, 2);
+			print_spell($spell, "Mana: $mana, Recast: {$recast}s");
+			if (!empty($DebugNpc)) {
+				print " (recast=" . $row["recast_delay"] . ", priority= " . $row["priority"] . ")";
 			}
 		}
-		print "</ul></div>"; // list-wrapper
+		if ($hasCasts) {
+			print "</ul>";
+		}
+		if ($proc || $hasCasts) {
+			print "</div>"; // list-wrapper
+		}
 	}
 }
 

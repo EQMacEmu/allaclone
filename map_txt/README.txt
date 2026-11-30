@@ -8,8 +8,9 @@ case does not matter (Qeynos_1.txt and qeynos_1.txt both work).
 Attribution
 -----------
 - Original cartography: Brewall (https://www.eqmaps.info/eq-map-files/)
-- Label layers may also include Project Miragul contributions present in
-  common Brewall / eqmaps packs.
+- Pack used in this repository was downloaded from:
+  https://github.com/CoastalRedwood/Zeal/tree/main/Zeal/zone_map_src/map_files
+- Label layers may also include Project Miragul contributions present in that pack.
 
 Validate
 --------
