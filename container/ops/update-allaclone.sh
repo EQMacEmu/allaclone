@@ -52,7 +52,7 @@ while IFS= read -r -d '' file; do
     [[ -f $source_dir/$file ]] || continue
     case "$file" in
         .*|*/.*|*~|*.bak|*.old|*.orig|*.save|*.swp|container/*|tests/*|includes/config*|includes/sql/*|includes/scss/*) continue ;;
-        quests/index.php|quests/zones.php|quests/datas/*.inc) ;;
+        quests/index.php|quests/zones.php|quests/potimeb.php|quests/manual_potimeb.php|quests/datas/*.inc) ;;
         quests/*) continue ;;
         fonts/*.woff2|fonts/OFL.txt) ;;
         *.php|*.js|*.css|*.gif|*.png|*.jpg|*.JPG|*.jpeg|*.svg|*.ico|map_txt/*.txt|maps/*) ;;

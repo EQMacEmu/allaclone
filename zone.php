@@ -350,6 +350,9 @@ if ($DisplayTaskInfo == TRUE) {
 }
 if ($AllowQuestsNPC == TRUE) {
 	print "<li><a href='" . html_attr($root_url . "quests/zones.php?aZone=" . $name_q) . "'>" . $zone_label . " Quest NPCs</a>";
+	if ($name === 'potimea' || $name === 'potimeb') {
+		print "<li><a href='" . html_attr($root_url . "quests/potimeb.php") . "'>Plane of Time B raid guide</a>";
+	}
 }
 print "</ul></div>";
 print "</div>"; // end left-col

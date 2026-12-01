@@ -3920,6 +3920,29 @@ table#resists-table th,
 .quest-walkthrough-steps > li {
   margin: 0.45em 0;
 }
+.quest-potimeb-toc {
+  margin: 0.75em 0 1.25em;
+  padding: 0.75em 1em;
+  background: rgba(220, 220, 220, 0.45);
+}
+.quest-potimeb-toc ol {
+  margin: 0.35em 0 0 1.25em;
+}
+.quest-potimeb-section {
+  margin: 1.5em 0;
+  padding-top: 0.5em;
+  border-top: 1px solid #ddd;
+}
+.quest-potimeb-trial,
+.quest-potimeb-god {
+  margin: 0.5em 0;
+  padding: 0.35em 0.5em;
+}
+.quest-potimeb-trial > summary,
+.quest-potimeb-god > summary {
+  cursor: pointer;
+  font-weight: 600;
+}
 .quest-encounter-flow-details,
 .quest-wave-npcs {
   margin: 0.5em 0;

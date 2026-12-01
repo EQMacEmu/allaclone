@@ -798,9 +798,471 @@ function quest_encounter_npc_has_win_trade($winTrades, $npcId) {
 }
 
 /**
+ * Load potimeb catalog helpers (manual overlay + guide data).
+ */
+function quest_ensure_potimeb_guide() {
+	static $loaded = false;
+	if ($loaded) {
+		return function_exists('potimeb_guide_catalog');
+	}
+	$loaded = true;
+	$path = dirname(__FILE__) . '/../quests/manual_potimeb.php';
+	if (is_file($path)) {
+		require_once $path;
+	}
+	return function_exists('potimeb_guide_catalog');
+}
+
+/** Spell link for potimeb guide (falls back to id label). */
+function quest_spell_link_html($spellId, $rootUrl = null, $fallbackLabel = null) {
+	global $tbspells, $root_url;
+	if ($rootUrl === null) {
+		$rootUrl = isset($root_url) ? $root_url : '';
+	}
+	$spellId = (int)$spellId;
+	if ($spellId <= 0) {
+		return htmlspecialchars((string)$fallbackLabel);
+	}
+	$name = '';
+	if (!empty($tbspells)) {
+		$name = GetFieldByQuery('name', "SELECT name FROM $tbspells WHERE id=$spellId");
+	}
+	if ($name === '' || $name === null) {
+		$name = $fallbackLabel !== null ? $fallbackLabel : ("Spell $spellId");
+	}
+	return '<a href="' . htmlspecialchars($rootUrl) . 'spell.php?id=' . $spellId . '">'
+		. htmlspecialchars($name) . '</a>';
+}
+
+/** Compact NPC id list as linked HTML. */
+function quest_npc_id_list_html($ids, $rootUrl = null) {
+	$bits = array();
+	foreach ((array)$ids as $id) {
+		$id = (int)$id;
+		if ($id > 0) {
+			$bits[] = quest_npc_link_html($id, $rootUrl);
+		}
+	}
+	return implode(', ', $bits);
+}
+
+/**
+ * Print one potimeb trial/phase walkthrough block (for zone encounter cards).
+ */
+function quest_print_potimeb_phase_walkthrough($db, $scriptFile, $opts = array()) {
+	if (!quest_ensure_potimeb_guide()) {
+		return false;
+	}
+	$section = potimeb_guide_section_for_script($scriptFile);
+	if (!$section) {
+		return false;
+	}
+	$trial = $section['trial'];
+	$phase = $section['phase'];
+	$rootUrl = isset($opts['root_url']) ? $opts['root_url'] : null;
+	$guideUrl = isset($opts['guide_url']) ? $opts['guide_url'] : '';
+
+	print "<div class='quest-encounter-walkthrough quest-potimeb-walkthrough'>";
+	print "<h5>How it runs</h5>";
+	if ($guideUrl !== '') {
+		$anchor = $trial ? $trial['id'] : $phase['id'];
+		print "<p class='quest-note'><a href=\"" . htmlspecialchars($guideUrl . '#' . $anchor) . "\">Full Plane of Time B guide</a></p>";
+	}
+
+	if ($trial) {
+		quest_print_potimeb_trial_body($trial, $rootUrl);
+	} else {
+		quest_print_potimeb_phase_body($phase, $rootUrl, array('compact' => true));
+	}
+	print "</div>";
+	return true;
+}
+
+/** Render a P1 trial body (steps, NPCs, HP, abilities). */
+function quest_print_potimeb_trial_body($trial, $rootUrl = null) {
+	if (!empty($trial['steps'])) {
+		print "<ol class='quest-walkthrough-steps'>";
+		foreach ($trial['steps'] as $step) {
+			print "<li>" . htmlspecialchars($step) . "</li>";
+		}
+		print "</ol>";
+	}
+	if (!empty($trial['npcs'])) {
+		print "<p><strong>NPCs</strong></p><ul class='quest-walkthrough-steps'>";
+		foreach ($trial['npcs'] as $n) {
+			print "<li>" . quest_npc_link_html((int)$n['id'], $rootUrl);
+			if (!empty($n['note'])) {
+				print " — " . htmlspecialchars($n['note']);
+			}
+			print "</li>";
+		}
+		print "</ul>";
+	}
+	if (!empty($trial['hp_events'])) {
+		print "<p><strong>Health events</strong></p><ul class='quest-walkthrough-steps'>";
+		foreach ($trial['hp_events'] as $ev) {
+			print "<li>" . htmlspecialchars($ev['pct'] . '%: ' . $ev['text']) . "</li>";
+		}
+		print "</ul>";
+	}
+	if (!empty($trial['abilities'])) {
+		print "<p><strong>Abilities</strong></p><ul class='quest-walkthrough-steps'>";
+		foreach ($trial['abilities'] as $ab) {
+			$sid = isset($ab['spell_id']) ? (int)$ab['spell_id'] : 0;
+			$label = isset($ab['label']) ? $ab['label'] : '';
+			print "<li>";
+			if ($sid > 0) {
+				print quest_spell_link_html($sid, $rootUrl, $label);
+				if ($label !== '') {
+					print " — " . htmlspecialchars($label);
+				}
+			} else {
+				print htmlspecialchars($label);
+			}
+			print "</li>";
+		}
+		print "</ul>";
+	}
+	if (!empty($trial['shadow'])) {
+		print "<p class='quest-note'>Shadow / already-killed status clears loot (ClearItemList).</p>";
+	}
+}
+
+/**
+ * Render a full phase body (P2–P6 or P1 summary).
+ * @param array $opts compact=true skips nested trial details for encounter cards
+ */
+function quest_print_potimeb_phase_body($phase, $rootUrl = null, $opts = array()) {
+	$compact = !empty($opts['compact']);
+	if (!empty($phase['summary'])) {
+		print "<p>" . htmlspecialchars($phase['summary']) . "</p>";
+	}
+	if (!empty($phase['steps'])) {
+		print "<ol class='quest-walkthrough-steps'>";
+		foreach ($phase['steps'] as $step) {
+			print "<li>" . htmlspecialchars($step) . "</li>";
+		}
+		print "</ol>";
+	}
+
+	if (!empty($phase['trials']) && !$compact) {
+		foreach ($phase['trials'] as $trial) {
+			print "<details class='quest-potimeb-trial' id=\"" . htmlspecialchars($trial['id']) . "\">";
+			print "<summary>" . htmlspecialchars($trial['title']);
+			if (!empty($trial['boss_id'])) {
+				print " — " . quest_npc_link_html((int)$trial['boss_id'], $rootUrl);
+			}
+			print "</summary>";
+			quest_print_potimeb_trial_body($trial, $rootUrl);
+			print "</details>";
+		}
+	} elseif (!empty($phase['trials']) && $compact) {
+		print "<ul class='quest-walkthrough-steps'>";
+		foreach ($phase['trials'] as $trial) {
+			print "<li>" . htmlspecialchars($trial['title']);
+			if (!empty($trial['boss_id'])) {
+				print ": " . quest_npc_link_html((int)$trial['boss_id'], $rootUrl);
+			}
+			print "</li>";
+		}
+		print "</ul>";
+		print "<p class='quest-note'>Open the full guide for per-trial spawn chains and HP events.</p>";
+	}
+
+	if (!empty($phase['bosses'])) {
+		print "<p><strong>Named</strong></p><ul class='quest-walkthrough-steps'>";
+		foreach ($phase['bosses'] as $b) {
+			print "<li>" . quest_npc_link_html((int)$b['id'], $rootUrl);
+			if (!empty($b['wing'])) {
+				print " <span class='quest-npc-meta'>(" . htmlspecialchars($b['wing']) . ")</span>";
+			}
+			print "</li>";
+		}
+		print "</ul>";
+	}
+
+	if (!empty($phase['trash']) && !$compact) {
+		print "<p><strong>Trash by wing</strong></p><ul class='quest-walkthrough-steps'>";
+		foreach ($phase['trash'] as $wing => $ids) {
+			print "<li><strong>" . htmlspecialchars($wing) . ":</strong> " . quest_npc_id_list_html($ids, $rootUrl) . "</li>";
+		}
+		print "</ul>";
+	}
+
+	if (!empty($phase['hp_events'])) {
+		print "<p><strong>Health events</strong></p><ul class='quest-walkthrough-steps'>";
+		foreach ($phase['hp_events'] as $ev) {
+			$line = (isset($ev['pct']) ? $ev['pct'] . '%: ' : '') . $ev['text'];
+			if (!empty($ev['npc_id'])) {
+				print "<li>" . quest_npc_link_html((int)$ev['npc_id'], $rootUrl) . " — " . htmlspecialchars($line) . "</li>";
+			} else {
+				print "<li>" . htmlspecialchars($line) . "</li>";
+			}
+		}
+		print "</ul>";
+	}
+
+	if (!empty($phase['waves'])) {
+		print "<p><strong>Waves</strong> (" . count($phase['waves']) . ")</p>";
+		print "<ol class='quest-walkthrough-steps'>";
+		foreach ($phase['waves'] as $w) {
+			print "<li><strong>Wave " . (int)$w['num'] . " (" . htmlspecialchars($w['theme']) . "):</strong> ";
+			print quest_npc_id_list_html($w['boss_ids'], $rootUrl);
+			if (!empty($w['trash_ids']) && !$compact) {
+				print "<br><span class='quest-npc-meta'>Trash: " . quest_npc_id_list_html($w['trash_ids'], $rootUrl) . "</span>";
+			}
+			if (!empty($w['note'])) {
+				print "<br><span class='quest-note'>" . htmlspecialchars($w['note']) . "</span>";
+			}
+			print "</li>";
+		}
+		print "</ol>";
+	}
+
+	if (!empty($phase['gods'])) {
+		foreach ($phase['gods'] as $god) {
+			print "<details class='quest-potimeb-god'>";
+			print "<summary>" . quest_npc_link_html((int)$god['id'], $rootUrl);
+			if (!empty($god['name'])) {
+				print " — " . htmlspecialchars($god['name']);
+			}
+			print "</summary>";
+			if (!empty($god['trash_note'])) {
+				print "<p>Trash unlock: " . htmlspecialchars($god['trash_note']);
+				if (!empty($god['trash_ids'])) {
+					print " (" . quest_npc_id_list_html($god['trash_ids'], $rootUrl) . ")";
+				}
+				print "</p>";
+			}
+			if (!empty($god['hp_events'])) {
+				print "<ul class='quest-walkthrough-steps'>";
+				foreach ($god['hp_events'] as $ev) {
+					print "<li>" . htmlspecialchars($ev['pct'] . '%: ' . $ev['text']) . "</li>";
+				}
+				print "</ul>";
+			}
+			if (!empty($god['stat_ladder']) && !$compact) {
+				print "<p><strong>Stat ladder</strong></p><ul class='quest-walkthrough-steps'>";
+				foreach ($god['stat_ladder'] as $row) {
+					$bits = array('state ' . $row['state']);
+					foreach (array('mr', 'fr', 'cr', 'pr', 'dr', 'ac', 'atk', 'accuracy', 'min_hit', 'max_hit', 'special', 'note', 'phase_spell') as $k) {
+						if (isset($row[$k]) && $row[$k] !== '') {
+							$bits[] = $k . '=' . $row[$k];
+						}
+					}
+					print "<li>" . htmlspecialchars(implode(', ', $bits)) . "</li>";
+				}
+				print "</ul>";
+			}
+			if (!empty($god['notes'])) {
+				print "<ul class='quest-walkthrough-steps'>";
+				foreach ($god['notes'] as $n) {
+					print "<li>" . htmlspecialchars($n) . "</li>";
+				}
+				print "</ul>";
+			}
+			print "</details>";
+		}
+	}
+
+	if (!empty($phase['npcs'])) {
+		print "<p><strong>NPCs</strong></p><ul class='quest-walkthrough-steps'>";
+		foreach ($phase['npcs'] as $n) {
+			print "<li>" . quest_npc_link_html((int)$n['id'], $rootUrl);
+			if (!empty($n['note'])) {
+				print " — " . htmlspecialchars($n['note']);
+			}
+			print "</li>";
+		}
+		print "</ul>";
+	}
+
+	if (!empty($phase['stat_ladder']) && !$compact) {
+		print "<p><strong>Quarm resist / AC states</strong></p><ul class='quest-walkthrough-steps'>";
+		foreach ($phase['stat_ladder'] as $row) {
+			$bits = array('state ' . $row['state']);
+			foreach (array('mr', 'fr', 'cr', 'pr', 'dr', 'ac', 'phase_spell') as $k) {
+				if (isset($row[$k])) {
+					$bits[] = $k . '=' . $row[$k];
+				}
+			}
+			print "<li>" . htmlspecialchars(implode(', ', $bits)) . "</li>";
+		}
+		print "</ul>";
+	}
+
+	if (!empty($phase['abilities']) && !$compact) {
+		print "<p><strong>Abilities</strong></p><ul class='quest-walkthrough-steps'>";
+		foreach ($phase['abilities'] as $ab) {
+			$sid = isset($ab['spell_id']) ? (int)$ab['spell_id'] : 0;
+			$label = isset($ab['label']) ? $ab['label'] : '';
+			print "<li>";
+			if ($sid > 0) {
+				print quest_spell_link_html($sid, $rootUrl, $label);
+			} else {
+				print htmlspecialchars($label);
+			}
+			print "</li>";
+		}
+		print "</ul>";
+	}
+
+	if (!empty($phase['notes'])) {
+		print "<ul class='quest-walkthrough-steps'>";
+		foreach ($phase['notes'] as $n) {
+			print "<li>" . htmlspecialchars($n) . "</li>";
+		}
+		print "</ul>";
+	}
+
+	if (!empty($phase['shadow'])) {
+		print "<p class='quest-note'>Shadow / already-killed status may clear loot (ClearItemList).</p>";
+	}
+}
+
+/**
+ * Print full Plane of Time B guide (TOC + entry + all phases).
+ *
+ * @param array $opts encounter_links map script basename => zones.php#encounter-N url
+ */
+function quest_print_potimeb_guide($db, $opts = array()) {
+	global $root_url;
+	if (!quest_ensure_potimeb_guide()) {
+		print "<p>PotimeB guide data unavailable.</p>";
+		return false;
+	}
+	$cat = potimeb_guide_catalog();
+	$root = isset($opts['root_url']) ? $opts['root_url'] : $root_url;
+	$encLinks = isset($opts['encounter_links']) ? $opts['encounter_links'] : array();
+
+	print "<div class='quest-potimeb-guide'>";
+	print "<p>" . htmlspecialchars($cat['summary']) . "</p>";
+
+	print "<nav class='quest-potimeb-toc'><h4>Contents</h4><ol>";
+	$entry = $cat['entry'];
+	print "<li><a href=\"#entry\">" . htmlspecialchars($entry['title']) . "</a></li>";
+	foreach ($cat['phases'] as $phase) {
+		print "<li><a href=\"#" . htmlspecialchars($phase['id']) . "\">" . htmlspecialchars($phase['title']) . "</a>";
+		if (!empty($phase['trials'])) {
+			print "<ul>";
+			foreach ($phase['trials'] as $trial) {
+				print "<li><a href=\"#" . htmlspecialchars($trial['id']) . "\">" . htmlspecialchars($trial['title']) . "</a></li>";
+			}
+			print "</ul>";
+		}
+		print "</li>";
+	}
+	print "</ol></nav>";
+
+	// Entry
+	print "<section class='quest-potimeb-section' id='entry'>";
+	print "<h3>" . htmlspecialchars($entry['title']) . "</h3>";
+	print "<p><a href=\"" . htmlspecialchars($root) . "zone.php?name=potimea\">Plane of Time A</a>";
+	print " → <a href=\"" . htmlspecialchars($root) . "zone.php?name=potimeb\">Plane of Time B</a>";
+	print " · <a href=\"" . htmlspecialchars($root) . "quests/zones.php?aZone=potimeb\">Quest encounters</a></p>";
+	if (!empty($entry['requirements'])) {
+		print "<p><strong>Requirements</strong></p><ul class='quest-walkthrough-steps'>";
+		foreach ($entry['requirements'] as $r) {
+			print "<li>" . htmlspecialchars($r) . "</li>";
+		}
+		print "</ul>";
+	}
+	if (!empty($entry['steps'])) {
+		print "<ol class='quest-walkthrough-steps'>";
+		foreach ($entry['steps'] as $s) {
+			print "<li>" . htmlspecialchars($s) . "</li>";
+		}
+		print "</ol>";
+	}
+	if (!empty($entry['dials'])) {
+		print "<p><strong>Dial doors (potimea)</strong></p><ul class='quest-walkthrough-steps'>";
+		foreach ($entry['dials'] as $d) {
+			print "<li>Door " . (int)$d['door'] . " → Trial " . (int)$d['trial'] . " "
+				. htmlspecialchars($d['name']) . " @ " . htmlspecialchars($d['loc']) . "</li>";
+		}
+		print "</ul>";
+	}
+	if (!empty($entry['caps'])) {
+		print "<p><strong>Region caps</strong></p><ul class='quest-walkthrough-steps'>";
+		foreach ($entry['caps'] as $k => $v) {
+			print "<li>" . htmlspecialchars("$k: $v") . "</li>";
+		}
+		print "</ul>";
+	}
+	if (!empty($entry['phase_locs'])) {
+		print "<p><strong>Later-phase landings</strong></p><ul class='quest-walkthrough-steps'>";
+		foreach ($entry['phase_locs'] as $k => $v) {
+			print "<li>" . htmlspecialchars("$k: $v") . "</li>";
+		}
+		print "</ul>";
+	}
+	if (!empty($entry['timers'])) {
+		print "<p><strong>Timers / extensions</strong></p><ul class='quest-walkthrough-steps'>";
+		foreach ($entry['timers'] as $k => $v) {
+			print "<li>" . htmlspecialchars("$k: $v") . "</li>";
+		}
+		print "</ul>";
+	}
+	if (!empty($entry['notes'])) {
+		print "<ul class='quest-walkthrough-steps'>";
+		foreach ($entry['notes'] as $n) {
+			print "<li>" . htmlspecialchars($n) . "</li>";
+		}
+		print "</ul>";
+	}
+	print "</section>";
+
+	foreach ($cat['phases'] as $phase) {
+		print "<section class='quest-potimeb-section' id=\"" . htmlspecialchars($phase['id']) . "\">";
+		print "<h3>" . htmlspecialchars($phase['title']) . "</h3>";
+		$sf = isset($phase['script_file']) ? basename($phase['script_file']) : '';
+		$linkKey = $sf !== '' ? strtolower(basename($sf, '.lua')) : '';
+		if ($linkKey !== '' && isset($encLinks[$linkKey])) {
+			print "<p class='quest-note'><a href=\"" . htmlspecialchars($encLinks[$linkKey]) . "\">Encounter card</a></p>";
+		} elseif (!empty($phase['trials'])) {
+			$bits = array();
+			foreach ($phase['trials'] as $trial) {
+				$tk = strtolower($trial['id']);
+				if (isset($encLinks[$tk])) {
+					$bits[] = '<a href="' . htmlspecialchars($encLinks[$tk]) . '">' . htmlspecialchars($trial['title']) . '</a>';
+				}
+			}
+			if ($bits) {
+				print "<p class='quest-note'>Encounter cards: " . implode(' · ', $bits) . "</p>";
+			}
+		}
+		quest_print_potimeb_phase_body($phase, $root, array('compact' => false));
+		print "</section>";
+	}
+
+	print "</div>";
+	return true;
+}
+
+/**
  * Print numbered "How it runs" walkthrough when synthesizer finds steps.
+ * PotimeB Phase*.lua encounters use the structured catalog instead.
  */
 function quest_print_encounter_walkthrough($db, $encounterId) {
+	global $tbquestencounter, $root_url;
+	$encounterId = (int)$encounterId;
+	if ($encounterId > 0 && quest_encounter_tables_ready($db) && quest_ensure_potimeb_guide()) {
+		$scriptFile = '';
+		$eres = mysqli_query($db, "SELECT script_file FROM $tbquestencounter WHERE id=$encounterId LIMIT 1");
+		if ($eres && ($er = mysqli_fetch_assoc($eres))) {
+			$scriptFile = isset($er['script_file']) ? $er['script_file'] : '';
+		}
+		if ($eres) {
+			mysqli_free_result($eres);
+		}
+		if ($scriptFile !== '' && potimeb_guide_section_for_script($scriptFile)) {
+			return quest_print_potimeb_phase_walkthrough($db, $scriptFile, array(
+				'root_url' => $root_url,
+				'guide_url' => $root_url . 'quests/potimeb.php',
+			));
+		}
+	}
+
 	$steps = quest_synthesize_encounter_walkthrough($db, $encounterId);
 	if (count($steps) === 0) {
 		return false;

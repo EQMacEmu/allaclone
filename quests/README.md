@@ -69,7 +69,7 @@ From each zone’s `*.lua` scripts:
 - Death `spawn2` / `unique_spawn` whose NPC arg is `eq.ChooseRandom(id[, id…])` with **literal or local-const** ids: one `quest_death_spawn` candidate edge per distinct id (coords always NULL). Unresolvable ChooseRandom args or `math.random` NPC args stay `dynamic_death_spawn` hints
 - **Encounter control-flow:** `encounters/*.lua` (and `eq.register_npc_event("Name", …)`) produce `quest_encounter` / `quest_encounter_member` / `quest_script_edge` via a bounded signal/timer/waypoint/trade/death walk (`lua_quest_encounter_extract.php`). Wave/SPAWNS/WAVES tables become **candidate** timer spawn edges (`confidence=table_field`), never `quest_death_spawn`. Death→`eq.signal` is a script edge, not “On death spawns.”
 - **Sirran exception:** `quests/manual_sirran.php` adds timer / combat notes for `airplane/encounters/Sirran.lua` (death→spawn comes from generic extraction)
-- **PotimeB exception:** `quests/manual_potimeb.php` adds phase / trial / shadow-loot notes for `potimeb/encounters/Phase*.lua` where opaque state remains; structural signal/spawn edges come from the encounter walker when present
+- **PotimeB exception:** `quests/manual_potimeb.php` holds a structured `potimeb_guide_catalog()` (entry dials, P1–P6 spawn chains, HP events, Bertox/Rallos/Quarm stat ladders) plus richer phase / trial / shadow-loot NPC notes for `potimeb/encounters/Phase*.lua`. Full guide: `quests/potimeb.php`. Zone encounter cards hook the same catalog for “How it runs.” Structural signal/spawn edges still come from the encounter walker when present
 - **Callers exception:** `quests/manual_callers.php` records fungusgrove blargrot→contract start / contract-return stop (GetID loops + table-driven contract ids); waves continue until stop or caller death
 - Literal `eq.spawn2` / `eq.unique_spawn` (and `quest::` equivalents) with numeric x/y/z into `quest_spawn`
 - Trade-branch spawns also store `source_npc_id` / `event_kind=trade` so quest pages can list co-spawns (counts + coords)
@@ -113,7 +113,7 @@ Zone encounter cards (`quests/zones.php`) and NPC quest pages (`quests/index.php
 - `quest_death_spawn` rows with literal coords
 - Path polylines for **all** plotted quest NPCs: DB `spawn2` grids, `quest_spawn.pathgrid` → `grid_entries`, and `quest_move_to` / handle `MoveTo` destinations
 
-Dynamic `GetX()` / ChooseRandom positions are never invented. **`potimeb` is excluded** from auto encounter / multi-NPC spawn aggregation (phase scripts stay on `manual_potimeb.php` notes; a Time map would be a separate custom job). Re-import Lua after extractor changes so maps pick up new `quest_move_to` / `pathgrid` rows.
+Dynamic `GetX()` / ChooseRandom positions are never invented. **`potimeb` is excluded** from auto encounter / multi-NPC spawn aggregation (use `quests/potimeb.php` + `manual_potimeb.php` catalog notes; a Time map would be a separate custom job). Re-import Lua after extractor changes so maps pick up new `quest_move_to` / `pathgrid` rows. Cross-links: `zone.php?name=potimea|potimeb` and `quests/zones.php?aZone=…` point at the raid guide.
 
 ## Tables
 

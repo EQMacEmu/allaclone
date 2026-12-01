@@ -153,15 +153,24 @@ if ($aZone != '' && $searchName == '' && !$hasItemSearch && quest_encounter_tabl
 	}
 }
 
+if ($aZone != "") {
+	$zn = GetFieldByQuery("long_name", "SELECT long_name FROM $tbzones WHERE short_name='" . addslashes($aZone) . "'");
+	print "<h3>" . htmlspecialchars($zn ? $zn : $aZone) . " ($rows NPCs)</h3>";
+	if ($aZone === 'potimea') {
+		print "<p class='quest-note'>Raid instance: click a dial in Plane of Time A to enter <a href=\"{$root_url}quests/potimeb.php\">Plane of Time B</a> "
+			. "(<a href=\"{$root_url}quests/zones.php?aZone=potimeb\">quest encounters</a>).</p>";
+	} elseif ($aZone === 'potimeb') {
+		print "<p class='quest-note'><a href=\"{$root_url}quests/potimeb.php\">Full Plane of Time B raid guide</a> — entry dials from "
+			. "<a href=\"{$root_url}zone.php?name=potimea\">potimea</a>, Phase 1–6 trials, gods, Quarm, HP events and stat ladders. "
+			. "Phase encounter cards below use the same catalog for “How it runs.”</p>";
+	}
+} elseif ($rows > 0 || count($encounters) > 0) {
+	print "<h3>Quest NPCs ($rows)</h3>";
+}
+
 if ($rows == 0 && count($encounters) === 0) {
 	print "<p>No quest NPCs found. Import Lua quests or broaden the search.</p>";
 } else {
-	if ($aZone != "") {
-		$zn = GetFieldByQuery("long_name", "SELECT long_name FROM $tbzones WHERE short_name='" . addslashes($aZone) . "'");
-		print "<h3>" . htmlspecialchars($zn ? $zn : $aZone) . " ($rows NPCs)</h3>";
-	} else {
-		print "<h3>Quest NPCs ($rows)</h3>";
-	}
 	if ($truncated) {
 		print "<p>Showing the first $maxRows quest NPCs. Pick a zone or search by name or item to narrow the list.</p>";
 	}

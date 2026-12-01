@@ -329,15 +329,20 @@ assert_true(!empty($p1e['has_named_say_trade']), 'potimeb overlay marks named co
 assert_true(isset($p1e['npc_content'][223032]), 'Terlok note bag');
 $terlokPhase = false;
 $terlokShadow = false;
+$terlokAssassinGate = false;
 foreach ($p1e['npc_content'][223032]['say_branches'] as $b) {
 	if ($b['keyword'] === 'phase' && stripos($b['response_text'], 'Earth') !== false) {
 		$terlokPhase = true;
+		if (stripos($b['response_text'], 'six assassin') !== false) {
+			$terlokAssassinGate = true;
+		}
 	}
 	if ($b['keyword'] === 'shadow' && stripos($b['response_text'], 'ClearItemList') !== false) {
 		$terlokShadow = true;
 	}
 }
 assert_true($terlokPhase, 'Terlok phase note');
+assert_true($terlokAssassinGate, 'Terlok phase note mentions six-assassin gate');
 assert_true($terlokShadow, 'Terlok shadow loot note');
 $assassinBoss = null;
 foreach ($p1e['death_spawns'] as $e) {
@@ -351,6 +356,14 @@ assert_true($assassinBoss !== null && $assassinBoss['coords_dynamic'] === false,
 $p6 = parse_lua_file($fixtures . '/Phase6.lua', 'encounters/Phase6.lua');
 assert_true(isset($p6['manual_overlay']) && $p6['manual_overlay'] === 'potimeb_phases', 'potimeb Phase6 overlay');
 assert_true(isset($p6['npc_content'][223008]) && isset($p6['npc_content'][223161]) && isset($p6['npc_content'][223159]), 'Quarm/egg/Zeb notes');
+$quarmStateNote = false;
+foreach ($p6['npc_content'][223008]['say_branches'] as $b) {
+	if ($b['keyword'] === 'phase' && stripos($b['response_text'], 'state 4') !== false
+		&& stripos($b['response_text'], 'AC 1000') !== false) {
+		$quarmStateNote = true;
+	}
+}
+assert_true($quarmStateNote, 'Quarm phase note mentions state 4 / AC 1000');
 $eggZeb = null;
 foreach ($p6['death_spawns'] as $e) {
 	if ((int)$e['source_npc_id'] === 223161 && (int)$e['spawned_npc_id'] === 223159) {
@@ -358,6 +371,33 @@ foreach ($p6['death_spawns'] as $e) {
 	}
 }
 assert_true($eggZeb !== null && $eggZeb['coords_dynamic'] === true, 'Egg→Zebuxoruk death edge');
+
+// Potimeb guide catalog (raid page data; no DB)
+require_once dirname(__FILE__) . '/../manual_potimeb.php';
+assert_true(function_exists('potimeb_guide_catalog'), 'potimeb_guide_catalog defined');
+$pCat = potimeb_guide_catalog();
+assert_true(isset($pCat['entry']['dials']) && count($pCat['entry']['dials']) === 5, 'catalog entry has 5 dials');
+assert_true(count($pCat['phases']) === 6, 'catalog has 6 phases');
+$p1Trials = isset($pCat['phases'][0]['trials']) ? $pCat['phases'][0]['trials'] : array();
+assert_true(count($p1Trials) === 5, 'P1 has 5 trials');
+$anarHp = false;
+foreach ($p1Trials as $t) {
+	if ($t['id'] === 'phase1water' && !empty($t['hp_events'])) {
+		foreach ($t['hp_events'] as $ev) {
+			if ((string)$ev['pct'] === '20' && stripos($ev['text'], '350') !== false) {
+				$anarHp = true;
+			}
+		}
+	}
+}
+assert_true($anarHp, 'catalog Anar 20% hit bump');
+$p3 = $pCat['phases'][2];
+assert_true(isset($p3['waves']) && count($p3['waves']) === 9, 'P3 has 9 waves');
+assert_true((int)$p3['boss_count'] === 18, 'P3 boss_count 18');
+$sec = potimeb_guide_section_for_script('potimeb/encounters/Phase1Water.lua');
+assert_true($sec && $sec['trial'] && $sec['trial']['boss_id'] === 223037, 'section lookup Phase1Water→Anar');
+$sec6 = potimeb_guide_section_for_script('encounters/Phase6.lua');
+assert_true($sec6 && $sec6['phase']['id'] === 'phase6' && $sec6['trial'] === null, 'section lookup Phase6');
 
 // Fungusgrove Callers farm overlay (GetID / table-driven contract ids)
 $callers = parse_lua_file($fixtures . '/encounter_callers_farm.lua', 'fungusgrove/encounters/Callers.lua');
