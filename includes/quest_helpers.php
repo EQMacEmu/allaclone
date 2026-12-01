@@ -1684,7 +1684,7 @@ function quest_print_encounter_walkthrough($db, $encounterId) {
 		if ($scriptFile !== '' && potimeb_guide_section_for_script($scriptFile)) {
 			return quest_print_potimeb_phase_walkthrough($db, $scriptFile, array(
 				'root_url' => $root_url,
-				'guide_url' => $root_url . 'quests/potimeb.php',
+				'guide_url' => $root_url . 'zone.php?name=potimeb',
 			));
 		}
 	}
@@ -2156,6 +2156,343 @@ function quest_print_npc_death_spawns($db, $npcId, $zoneShort = '') {
 	} elseif ($spawns) {
 		mysqli_free_result($spawns);
 	}
+}
+
+/**
+ * Zone-page death→spawn summary: group quest_death_spawn by source, classify
+ * event vs PH-farm noise, and de-dupe sources already covered by encounter cards.
+ *
+ * @return array{
+ *   skip_reason:?string,
+ *   event_groups:array,
+ *   ph_farms:array,
+ *   participant_npc_ids:array<int,true>,
+ *   map_points:array
+ * }
+ */
+function quest_fetch_zone_death_spawn_groups($db, $zoneShort) {
+	global $tbquestdeathspawn, $tbquestencounter, $tbquestencountermember, $hide_npc_id;
+
+	$empty = array(
+		'skip_reason' => null,
+		'event_groups' => array(),
+		'ph_farms' => array(),
+		'participant_npc_ids' => array(),
+		'map_points' => array(),
+	);
+	$zoneShort = preg_replace('/[^a-zA-Z0-9_]/', '', (string)$zoneShort);
+	if ($zoneShort === '' || !quest_death_spawn_table_ready($db)) {
+		return $empty;
+	}
+	if (strtolower($zoneShort) === 'potimeb') {
+		$empty['skip_reason'] = 'potimeb';
+		return $empty;
+	}
+
+	$hideClause = '';
+	if (!empty($hide_npc_id)) {
+		$ids = implode(',', array_map('intval', $hide_npc_id));
+		$hideClause = " AND source_npc_id NOT IN ($ids) AND spawned_npc_id NOT IN ($ids)";
+	}
+
+	$res = mysqli_query($db, "SELECT source_npc_id, spawned_npc_id, call_kind, event_kind,
+			x, y, z, heading, script_file, line_no
+		FROM $tbquestdeathspawn
+		WHERE zone_short='" . addslashes($zoneShort) . "'
+		$hideClause
+		ORDER BY source_npc_id, spawned_npc_id, line_no, id");
+	if (!$res) {
+		return $empty;
+	}
+
+	$bySource = array(); // source => group
+	while ($row = mysqli_fetch_assoc($res)) {
+		$src = (int)$row['source_npc_id'];
+		$dst = (int)$row['spawned_npc_id'];
+		if ($src <= 0 || $dst <= 0) {
+			continue;
+		}
+		if (!isset($bySource[$src])) {
+			$bySource[$src] = array(
+				'source_npc_id' => $src,
+				'spawns' => array(), // spawned_id => count
+				'edge_count' => 0,
+				'script_files' => array(),
+				'coords' => array(),
+			);
+		}
+		if (!isset($bySource[$src]['spawns'][$dst])) {
+			$bySource[$src]['spawns'][$dst] = 0;
+		}
+		$bySource[$src]['spawns'][$dst]++;
+		$bySource[$src]['edge_count']++;
+		if (!empty($row['script_file'])) {
+			$bySource[$src]['script_files'][$row['script_file']] = true;
+		}
+		if ($row['x'] !== null && $row['y'] !== null && is_numeric($row['x']) && is_numeric($row['y'])) {
+			$bySource[$src]['coords'][] = array(
+				'npc_id' => $dst,
+				'x' => (float)$row['x'],
+				'y' => (float)$row['y'],
+				'z' => ($row['z'] !== null && is_numeric($row['z'])) ? (float)$row['z'] : 0.0,
+			);
+		}
+	}
+	mysqli_free_result($res);
+	if (count($bySource) === 0) {
+		return $empty;
+	}
+
+	// Encounter de-dupe: sources already non-wave members of a zone encounter are omitted
+	// (their death chains appear in encounter walkthroughs).
+	$encounterSources = array();
+	if (quest_encounter_tables_ready($db) && !empty($tbquestencounter) && !empty($tbquestencountermember)) {
+		$mres = mysqli_query($db, "SELECT DISTINCT m.npc_id
+			FROM $tbquestencountermember m
+			JOIN $tbquestencounter e ON e.id = m.encounter_id
+			WHERE e.zone_short='" . addslashes($zoneShort) . "'
+			AND m.role <> 'wave_type'");
+		while ($mres && ($mr = mysqli_fetch_assoc($mres))) {
+			$encounterSources[(int)$mr['npc_id']] = true;
+		}
+		if ($mres) {
+			mysqli_free_result($mres);
+		}
+	}
+
+	// PH-farm detection: spawned-type signature with ≥5 sources and ≤2 distinct spawn types
+	// across that source set. Bucket key = sorted spawn-id list per source when the zone-wide
+	// set of sources sharing an identical spawn-id set is large.
+	$sigToSources = array(); // sig => [source_id, ...]
+	foreach ($bySource as $src => $g) {
+		$spawnIds = array_keys($g['spawns']);
+		sort($spawnIds, SORT_NUMERIC);
+		$sig = implode(',', $spawnIds);
+		if (!isset($sigToSources[$sig])) {
+			$sigToSources[$sig] = array();
+		}
+		$sigToSources[$sig][] = $src;
+	}
+	$phFarmSource = array(); // source_id => sig
+	$phFarms = array();
+	foreach ($sigToSources as $sig => $sources) {
+		$spawnIds = ($sig === '') ? array() : array_map('intval', explode(',', $sig));
+		if (count($sources) >= 5 && count($spawnIds) >= 1 && count($spawnIds) <= 2) {
+			$phFarms[] = array(
+				'kind' => 'ph_farm',
+				'spawned_npc_ids' => $spawnIds,
+				'source_npc_ids' => $sources,
+				'source_count' => count($sources),
+			);
+			foreach ($sources as $sid) {
+				$phFarmSource[(int)$sid] = $sig;
+			}
+		}
+	}
+
+	$eventGroups = array();
+	$participants = array();
+	$mapPoints = array();
+	$mapSeen = array();
+	foreach ($bySource as $src => $g) {
+		$src = (int)$src;
+		if (isset($encounterSources[$src])) {
+			continue;
+		}
+		if (isset($phFarmSource[$src])) {
+			continue;
+		}
+		$distinct = count($g['spawns']);
+		$maxSame = 0;
+		foreach ($g['spawns'] as $cnt) {
+			if ($cnt > $maxSame) {
+				$maxSame = $cnt;
+			}
+		}
+		// Event-quality (≥2 types or ≥2 of same) always kept; remaining non-farm singles
+		// still listed so sparse zones like hateplane surface Maestro→Hand chains.
+		$g['kind'] = ($distinct >= 2 || $maxSame >= 2 || $g['edge_count'] >= 2) ? 'event' : 'single';
+		$g['script_files'] = array_keys($g['script_files']);
+		$eventGroups[] = $g;
+		$participants[$src] = true;
+		foreach ($g['spawns'] as $dst => $_c) {
+			$participants[(int)$dst] = true;
+		}
+		if (function_exists('map_quest_spawn_point') && function_exists('map_quest_points_push')) {
+			foreach ($g['coords'] as $c) {
+				$pt = map_quest_spawn_point(
+					(int)$c['npc_id'],
+					$c['x'],
+					$c['y'],
+					$c['z'],
+					$zoneShort,
+					'cosspawn',
+					true
+				);
+				if ($pt) {
+					map_quest_points_push($mapPoints, $mapSeen, $pt);
+				}
+			}
+		}
+	}
+
+	// Stable order: multi-spawn events first, then by source id.
+	usort($eventGroups, function ($a, $b) {
+		$ae = ($a['kind'] === 'event') ? 0 : 1;
+		$be = ($b['kind'] === 'event') ? 0 : 1;
+		if ($ae !== $be) {
+			return $ae - $be;
+		}
+		if ($b['edge_count'] !== $a['edge_count']) {
+			return $b['edge_count'] - $a['edge_count'];
+		}
+		return $a['source_npc_id'] - $b['source_npc_id'];
+	});
+
+	return array(
+		'skip_reason' => null,
+		'event_groups' => $eventGroups,
+		'ph_farms' => $phFarms,
+		'participant_npc_ids' => $participants,
+		'map_points' => $mapPoints,
+	);
+}
+
+/**
+ * NPC ids from filtered death-spawn groups suitable for widening the zone NPC list.
+ * @return array<int>
+ */
+function quest_zone_death_spawn_list_npc_ids($deathGroups) {
+	if (!is_array($deathGroups) || empty($deathGroups['participant_npc_ids'])) {
+		return array();
+	}
+	$ids = array_map('intval', array_keys($deathGroups['participant_npc_ids']));
+	$ids = array_values(array_filter($ids, function ($id) {
+		return $id > 0;
+	}));
+	sort($ids, SORT_NUMERIC);
+	return $ids;
+}
+
+/**
+ * Render zone-page Death spawn events section (filtered classic quest_death_spawn).
+ * Returns true when anything was printed.
+ */
+function quest_print_zone_death_spawns($db, $zoneShort, $deathGroups = null, $opts = array()) {
+	global $root_url;
+
+	$zoneShort = preg_replace('/[^a-zA-Z0-9_]/', '', (string)$zoneShort);
+	if ($zoneShort === '') {
+		return false;
+	}
+	if ($deathGroups === null) {
+		$deathGroups = quest_fetch_zone_death_spawn_groups($db, $zoneShort);
+	}
+	if (!is_array($deathGroups)) {
+		return false;
+	}
+
+	if (!empty($deathGroups['skip_reason']) && $deathGroups['skip_reason'] === 'potimeb') {
+		print "<div class='quest-death-spawn-section' id='death-spawns'>";
+		print "<h4>Death spawn events</h4>";
+		print "<p class='quest-note'>Plane of Time B death/spawn chains are covered by the "
+			. "<a href=\"" . htmlspecialchars($root_url) . "zone.php?name=potimeb#raid-guide\">raid guide</a> "
+			. "and phase encounter cards — not listed raw here.</p>";
+		print "</div>";
+		return true;
+	}
+
+	$events = isset($deathGroups['event_groups']) ? $deathGroups['event_groups'] : array();
+	$farms = isset($deathGroups['ph_farms']) ? $deathGroups['ph_farms'] : array();
+	if (count($events) === 0 && count($farms) === 0) {
+		return false;
+	}
+
+	print "<div class='quest-death-spawn-section' id='death-spawns'>";
+	print "<h4>Death spawn events</h4>";
+	print "<p class='quest-note'>Classic script death→spawn edges (flagging warders, named chains). "
+		. "PH-style many→few farms are collapsed below when present.</p>";
+
+	if (count($events) > 0) {
+		print "<ul class='quest-npc-list quest-death-spawn-list'>";
+		foreach ($events as $g) {
+			$src = (int)$g['source_npc_id'];
+			$srcLabel = GetFieldByQuery('name', "SELECT name FROM npc_types WHERE id=$src");
+			$srcName = $srcLabel ? quest_npc_display_name($srcLabel) : ('NPC ' . $src);
+			$hasQuest = (int)GetFieldByQuery('c', "SELECT COUNT(*) AS c FROM quest_npc
+				WHERE npc_id=$src AND zone_short='" . addslashes($zoneShort) . "'") > 0;
+			print "<li>";
+			if ($hasQuest) {
+				print "<a href=\"" . htmlspecialchars(quest_npc_detail_url($src, $zoneShort)) . "\">"
+					. htmlspecialchars($srcName) . "</a>";
+			} else {
+				print quest_npc_link_html($src, $root_url);
+			}
+			print " <span class='quest-npc-meta'>on death →</span> ";
+			$bits = array();
+			foreach ($g['spawns'] as $dst => $cnt) {
+				$dst = (int)$dst;
+				$cnt = (int)$cnt;
+				$link = quest_npc_link_html($dst, $root_url);
+				if ($cnt > 1) {
+					$link .= " ×$cnt";
+				}
+				$bits[] = $link;
+			}
+			print implode(', ', $bits);
+			if (!empty($g['script_files'])) {
+				print " <span class='quest-npc-meta'>("
+					. htmlspecialchars(implode(', ', $g['script_files'])) . ")</span>";
+			}
+			print "</li>";
+		}
+		print "</ul>";
+	}
+
+	if (count($farms) > 0) {
+		print "<details class='quest-death-spawn-ph'><summary>Placeholder / shared death spawns ("
+			. count($farms) . ")</summary><ul class='quest-npc-list'>";
+		foreach ($farms as $farm) {
+			$srcCount = (int)$farm['source_count'];
+			$spawnBits = array();
+			foreach ($farm['spawned_npc_ids'] as $dst) {
+				$spawnBits[] = quest_npc_link_html((int)$dst, $root_url);
+			}
+			print "<li>$srcCount NPCs → " . implode(', ', $spawnBits) . "</li>";
+		}
+		print "</ul></details>";
+	}
+
+	$showMap = !isset($opts['show_map']) || !empty($opts['show_map']);
+	$mapPoints = isset($deathGroups['map_points']) ? $deathGroups['map_points'] : array();
+	if ($showMap && count($mapPoints) > 0
+		&& function_exists('quest_zone_skip_auto_spawn_map')
+		&& !quest_zone_skip_auto_spawn_map($zoneShort)
+		&& function_exists('map_txt_available') && map_txt_available($zoneShort)
+		&& function_exists('render_interactive_map')) {
+		print "<h5>Death spawn map</h5>";
+		print "<p class='quest-note'>Literal death→spawn coordinates from quest scripts; dynamic GetX positions omitted.</p>";
+		$exclude = array();
+		foreach ($mapPoints as $pt) {
+			if (!empty($pt['npc_id'])) {
+				$exclude[] = (int)$pt['npc_id'];
+			}
+		}
+		$base = $root_url . 'quests/zones.php?aZone=' . rawurlencode($zoneShort) . '#death-spawns';
+		$mapOpts = array(
+			'all_paths_url' => $base,
+			'npc_paths_url' => $base,
+			'all_paths_active' => false,
+			'prefer_quest_focus' => true,
+		);
+		if (function_exists('map_with_nearby_options')) {
+			$mapOpts = map_with_nearby_options($zoneShort, $mapPoints, $mapOpts, $exclude);
+		}
+		render_interactive_map($zoneShort, $mapPoints, array(), array(), 'spawns', $mapOpts);
+	}
+
+	print "</div>";
+	return true;
 }
 
 /** One faction-page list ("Raised by quests" etc.), grouping an NPC's hits into a single entry. */

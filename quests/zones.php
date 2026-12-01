@@ -28,6 +28,22 @@ if ($searchItemRaw !== '') {
 $searchName = isset($_REQUEST['q']) ? trim($_REQUEST['q']) : '';
 $hasItemSearch = ($searchItemId > 0 || $searchItemName !== '');
 
+// Drop empty q=/item_id= from the URL (form submit always sends blank fields).
+$hasEmptyQ = array_key_exists('q', $_GET) && trim((string)$_GET['q']) === '';
+$hasEmptyItem = array_key_exists('item_id', $_GET) && trim((string)$_GET['item_id']) === '';
+if (($hasEmptyQ || $hasEmptyItem) && $searchName === '' && !$hasItemSearch) {
+	$clean = 'quests/zones.php';
+	$qs = array();
+	if ($aZone !== '') {
+		$qs[] = 'aZone=' . rawurlencode($aZone);
+	}
+	if (count($qs) > 0) {
+		$clean .= '?' . implode('&', $qs);
+	}
+	header('Location: ' . $root_url . $clean, true, 302);
+	exit;
+}
+
 $Title = "Quests by zone";
 include('../includes/headers.php');
 
@@ -86,6 +102,25 @@ if ($searchItemId > 0) {
 		WHERE it.Name LIKE '%$itemLike%' AND t.npc_id=qn.npc_id AND t.zone_short=qn.zone_short)";
 }
 
+$deathGroups = null;
+$deathListNpcIds = array();
+if ($aZone != '' && $searchName == '' && !$hasItemSearch) {
+	$deathGroups = quest_fetch_zone_death_spawn_groups($db, $aZone);
+	$deathListNpcIds = quest_zone_death_spawn_list_npc_ids($deathGroups);
+}
+
+$npcListClause = "
+	AND (
+		EXISTS (SELECT 1 FROM $tbquesttrade t WHERE t.quest_npc_id=qn.id)
+		OR EXISTS (SELECT 1 FROM $tbquestsaybranch s WHERE s.quest_npc_id=qn.id)
+		OR EXISTS (SELECT 1 FROM $tbquestfactionhit h WHERE h.quest_npc_id=qn.id)";
+if (count($deathListNpcIds) > 0) {
+	$npcListClause .= "
+		OR qn.npc_id IN (" . implode(',', array_map('intval', $deathListNpcIds)) . ")";
+}
+$npcListClause .= "
+	)";
+
 $maxRows = 500;
 $query = "SELECT qn.npc_id, qn.npc_name, qn.zone_short, $tbzones.long_name,
 	(SELECT COUNT(*) FROM $tbquesttrade t WHERE t.quest_npc_id=qn.id) AS trade_count,
@@ -94,11 +129,7 @@ $query = "SELECT qn.npc_id, qn.npc_name, qn.zone_short, $tbzones.long_name,
 	JOIN $tbzones ON $tbzones.short_name=qn.zone_short
 	WHERE $where
 	" . quest_visibility_filter('qn.npc_id') . "
-	AND (
-		EXISTS (SELECT 1 FROM $tbquesttrade t WHERE t.quest_npc_id=qn.id)
-		OR EXISTS (SELECT 1 FROM $tbquestsaybranch s WHERE s.quest_npc_id=qn.id)
-		OR EXISTS (SELECT 1 FROM $tbquestfactionhit h WHERE h.quest_npc_id=qn.id)
-	)
+	$npcListClause
 	ORDER BY $tbzones.long_name ASC, qn.npc_name ASC
 	LIMIT " . ($maxRows + 1);
 $result = mysqli_query($db, $query) or message_die('quests/zones.php', 'MYSQL_QUERY', $query, mysqli_error($db));
@@ -157,22 +188,34 @@ if ($aZone != "") {
 	$zn = GetFieldByQuery("long_name", "SELECT long_name FROM $tbzones WHERE short_name='" . addslashes($aZone) . "'");
 	print "<h3>" . htmlspecialchars($zn ? $zn : $aZone) . " ($rows NPCs)</h3>";
 	if ($aZone === 'potimea') {
-		print "<p class='quest-note'>Raid instance: click a dial in Plane of Time A to enter <a href=\"{$root_url}quests/potimeb.php\">Plane of Time B</a> "
+		print "<p class='quest-note'>Raid instance: click a dial in Plane of Time A to enter <a href=\"{$root_url}zone.php?name=potimeb#raid-guide\">Plane of Time B</a> "
 			. "(<a href=\"{$root_url}quests/zones.php?aZone=potimeb\">quest encounters</a>).</p>";
 	} elseif ($aZone === 'potimeb') {
-		print "<p class='quest-note'><a href=\"{$root_url}quests/potimeb.php\">Full Plane of Time B raid guide</a> — entry dials from "
+		print "<p class='quest-note'><a href=\"{$root_url}zone.php?name=potimeb#raid-guide\">Full Plane of Time B raid guide</a> — entry dials from "
 			. "<a href=\"{$root_url}zone.php?name=potimea\">potimea</a>, Phase 1–6 trials, gods, Quarm, HP events and stat ladders. "
-			. "Phase encounter cards below use the same catalog for “How it runs.”</p>";
+			. "Phase/wave spawn maps are on the zone page. Phase encounter cards below use the same catalog for “How it runs.”</p>";
 	}
-} elseif ($rows > 0 || count($encounters) > 0) {
+} elseif ($rows > 0 || count($encounters) > 0 || ($deathGroups && (
+		!empty($deathGroups['event_groups']) || !empty($deathGroups['ph_farms']) || !empty($deathGroups['skip_reason'])
+	))) {
 	print "<h3>Quest NPCs ($rows)</h3>";
 }
 
-if ($rows == 0 && count($encounters) === 0) {
+$hasDeathSection = $deathGroups && (
+	!empty($deathGroups['event_groups'])
+	|| !empty($deathGroups['ph_farms'])
+	|| !empty($deathGroups['skip_reason'])
+);
+
+if ($rows == 0 && count($encounters) === 0 && !$hasDeathSection) {
 	print "<p>No quest NPCs found. Import Lua quests or broaden the search.</p>";
 } else {
 	if ($truncated) {
 		print "<p>Showing the first $maxRows quest NPCs. Pick a zone or search by name or item to narrow the list.</p>";
+	}
+
+	if ($aZone != '' && $searchName == '' && !$hasItemSearch && $hasDeathSection) {
+		quest_print_zone_death_spawns($db, $aZone, $deathGroups);
 	}
 
 	foreach ($encounters as $er) {
@@ -191,6 +234,20 @@ if ($rows == 0 && count($encounters) === 0) {
 		}
 		if ($meta) {
 			print "<p class='quest-npc-meta'>" . htmlspecialchars(implode(' · ', $meta)) . "</p>";
+		}
+		$nonWaveMembers = 0;
+		$waveTypeMembers = 0;
+		foreach ($er['members'] as $mrCheck) {
+			if ($mrCheck['role'] === 'wave_type') {
+				$waveTypeMembers++;
+			} else {
+				$nonWaveMembers++;
+			}
+		}
+		if ($nonWaveMembers === 0 && $waveTypeMembers > 0 && $hasDeathSection
+			&& empty($deathGroups['skip_reason'])) {
+			print "<p class='quest-note'>Timed combat wave adds. Post-kill death→spawn events "
+				. "(for example flagging warders) are listed under <a href=\"#death-spawns\">Death spawn events</a>.</p>";
 		}
 		quest_print_encounter_walkthrough($db, $eid);
 		if (!quest_zone_skip_auto_spawn_map($aZone) && map_txt_available($aZone)) {
