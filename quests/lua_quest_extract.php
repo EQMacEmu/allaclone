@@ -1081,51 +1081,102 @@ function extract_move_to_and_timers($text, $rel, $stemNpcId = null) {
 }
 
 /**
- * Literal spawn2/unique_spawn calls inside a line range (trade/say branch).
+ * Spawn2/unique_spawn calls inside a line range (trade/say branch).
+ * Literal x,y,z kept; dynamic coords (GetX etc.) stored as null (still linked by npc_id).
  */
 function extract_literal_spawns_from_lines($lines, $rel, $lineOffset, $locals = array()) {
 	$out = array();
-	$re = '/\b(?:eq\.|quest::)(spawn2|unique_spawn)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*,\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*,\s*[^,]+\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)(?:\s*,\s*(-?\d+(?:\.\d+)?))?/i';
+	$reLit = '/\b(?:eq\.|quest::)(spawn2|unique_spawn)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*,\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*,\s*[^,]+\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)(?:\s*,\s*(-?\d+(?:\.\d+)?))?/i';
+	$reNpc = '/\b(?:eq\.|quest::)(spawn2|unique_spawn)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*,/i';
 	$n = count($lines);
 	for ($i = 0; $i < $n; $i++) {
-		if (!preg_match_all($re, $lines[$i], $matches, PREG_SET_ORDER)) {
+		$line = $lines[$i];
+		if (!preg_match('/\b(?:eq\.|quest::)(spawn2|unique_spawn)\s*\(/i', $line)) {
 			continue;
 		}
-		foreach ($matches as $m) {
-			$first = $m[2];
-			if (ctype_digit($first)) {
-				$npcId = (int)$first;
-			} elseif (isset($locals[$first])) {
-				$npcId = $locals[$first];
-			} else {
-				continue;
-			}
-			if ($npcId <= 0) {
-				continue;
-			}
-			$pathgrid = 0;
-			$gridTok = $m[3];
-			if (ctype_digit($gridTok)) {
-				$pathgrid = (int)$gridTok;
-			} elseif (isset($locals[$gridTok])) {
-				$pathgrid = (int)$locals[$gridTok];
-			}
-			if ($pathgrid < 0) {
+		// Prefer full literal-coord matches on the line.
+		$matchedSpans = array();
+		if (preg_match_all($reLit, $line, $matches, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
+			foreach ($matches as $m) {
+				$first = $m[2][0];
+				if (ctype_digit($first)) {
+					$npcId = (int)$first;
+				} elseif (isset($locals[$first])) {
+					$npcId = (int)$locals[$first];
+				} else {
+					continue;
+				}
+				if ($npcId <= 0) {
+					continue;
+				}
 				$pathgrid = 0;
+				$gridTok = $m[3][0];
+				if (ctype_digit($gridTok)) {
+					$pathgrid = (int)$gridTok;
+				} elseif (isset($locals[$gridTok])) {
+					$pathgrid = (int)$locals[$gridTok];
+				}
+				if ($pathgrid < 0) {
+					$pathgrid = 0;
+				}
+				$matchedSpans[] = array($m[0][1], $m[0][1] + strlen($m[0][0]));
+				$out[] = array(
+					'npc_id' => $npcId,
+					'x' => (float)$m[4][0],
+					'y' => (float)$m[5][0],
+					'z' => (float)$m[6][0],
+					'heading' => (isset($m[7][0]) && $m[7][0] !== '') ? (float)$m[7][0] : 0.0,
+					'pathgrid' => $pathgrid,
+					'coords_dynamic' => false,
+					'script_file' => $rel,
+					'line_no' => $i + 1 + $lineOffset,
+					'call_kind' => strtolower($m[1][0]),
+					'source_npc_id' => 0,
+					'event_kind' => '',
+				);
 			}
-			$out[] = array(
-				'npc_id' => $npcId,
-				'x' => (float)$m[4],
-				'y' => (float)$m[5],
-				'z' => (float)$m[6],
-				'heading' => (isset($m[7]) && $m[7] !== '') ? (float)$m[7] : 0.0,
-				'pathgrid' => $pathgrid,
-				'script_file' => $rel,
-				'line_no' => $i + 1 + $lineOffset,
-				'call_kind' => strtolower($m[1]),
-				'source_npc_id' => 0,
-				'event_kind' => '',
-			);
+		}
+		// Dynamic-coord calls: resolve npc id only (null x/y/z).
+		if (preg_match_all($reNpc, $line, $dynMatches, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
+			foreach ($dynMatches as $m) {
+				$start = $m[0][1];
+				$end = $start + strlen($m[0][0]);
+				$covered = false;
+				foreach ($matchedSpans as $span) {
+					if ($start >= $span[0] && $start < $span[1]) {
+						$covered = true;
+						break;
+					}
+				}
+				if ($covered) {
+					continue;
+				}
+				$first = $m[2][0];
+				if (ctype_digit($first)) {
+					$npcId = (int)$first;
+				} elseif (isset($locals[$first])) {
+					$npcId = (int)$locals[$first];
+				} else {
+					continue;
+				}
+				if ($npcId <= 0) {
+					continue;
+				}
+				$out[] = array(
+					'npc_id' => $npcId,
+					'x' => null,
+					'y' => null,
+					'z' => null,
+					'heading' => null,
+					'pathgrid' => 0,
+					'coords_dynamic' => true,
+					'script_file' => $rel,
+					'line_no' => $i + 1 + $lineOffset,
+					'call_kind' => strtolower($m[1][0]),
+					'source_npc_id' => 0,
+					'event_kind' => '',
+				);
+			}
 		}
 	}
 	return $out;
@@ -1569,6 +1620,22 @@ function append_extracted_trade(&$result, $lines, $rel, $lineNo, $branchStart, $
 		);
 	}
 	$spawns = extract_literal_spawns_from_lines($branchLines, $rel, $branchStart, $locals);
+	if (count($spawns) > 0) {
+		$spawnIds = array();
+		foreach ($spawns as $sp) {
+			$nid = (int)$sp['npc_id'];
+			if ($nid > 0) {
+				$spawnIds[$nid] = true;
+			}
+		}
+		$idList = array_keys($spawnIds);
+		sort($idList, SORT_NUMERIC);
+		if (count($idList) === 1) {
+			$effectNotes[] = 'spawns npc ' . $idList[0];
+		} elseif (count($idList) > 1) {
+			$effectNotes[] = 'spawns npcs ' . implode(', ', $idList);
+		}
+	}
 	$result['trades'][] = array(
 		'line_no' => $lineNo,
 		'script_file' => $rel,

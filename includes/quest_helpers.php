@@ -193,7 +193,69 @@ function quest_trade_reward_extras($tradeRow) {
 			},
 			$note
 		);
+		$note = preg_replace_callback(
+			'/\bspawns npcs? ((?:\d+(?:,\s*)?)+)/',
+			function ($m) use ($root_url) {
+				$ids = preg_split('/,\s*/', $m[1]);
+				$links = array();
+				foreach ($ids as $idStr) {
+					$nid = (int)$idStr;
+					if ($nid <= 0) {
+						continue;
+					}
+					$links[] = quest_npc_link_html($nid, $root_url);
+				}
+				if (count($links) === 0) {
+					return $m[0];
+				}
+				return 'spawns ' . implode(', ', $links);
+			},
+			$note
+		);
 		$parts[] = $note;
+	}
+	return $parts;
+}
+
+/**
+ * Distinct NPC ids spawned by a trading NPC (quest_spawn event_kind=trade).
+ * @return int[]
+ */
+function quest_trade_spawn_npc_ids($db, $sourceNpcId, $zoneShort = '') {
+	global $tbquestspawn;
+
+	$sourceNpcId = (int)$sourceNpcId;
+	if ($sourceNpcId <= 0 || empty($tbquestspawn)) {
+		return array();
+	}
+	$res = @mysqli_query($db, "SHOW TABLES LIKE '" . addslashes($tbquestspawn) . "'");
+	if (!$res || mysqli_num_rows($res) === 0) {
+		if ($res) {
+			mysqli_free_result($res);
+		}
+		return array();
+	}
+	mysqli_free_result($res);
+	$zq = ($zoneShort !== '') ? " AND zone_short='" . addslashes($zoneShort) . "'" : '';
+	$q = mysqli_query($db, "SELECT DISTINCT npc_id FROM $tbquestspawn
+		WHERE source_npc_id=$sourceNpcId AND event_kind='trade' $zq
+		ORDER BY npc_id LIMIT 64");
+	$ids = array();
+	while ($q && ($row = mysqli_fetch_assoc($q))) {
+		$ids[] = (int)$row['npc_id'];
+	}
+	if ($q) {
+		mysqli_free_result($q);
+	}
+	return $ids;
+}
+
+/** HTML bits for trade co-spawns (“spawns N”). */
+function quest_trade_spawn_link_parts($db, $sourceNpcId, $zoneShort = '') {
+	global $root_url;
+	$parts = array();
+	foreach (quest_trade_spawn_npc_ids($db, $sourceNpcId, $zoneShort) as $nid) {
+		$parts[] = quest_npc_link_html($nid, $root_url);
 	}
 	return $parts;
 }
@@ -229,12 +291,12 @@ function quest_print_item_trades($db, $itemId, $role) {
 
 		$zoneEsc = addslashes($row['zone']);
 		$tq = "SELECT t.id, t.reward_exp, t.copper, t.silver, t.gold, t.platinum, t.reward_faction_flag,
-				t.give_copper, t.give_silver, t.give_gold, t.give_platinum
+				t.give_copper, t.give_silver, t.give_gold, t.give_platinum, t.effect_notes
 			FROM $tbquesttrade t
 			JOIN $tbquesttradeitem ti ON ti.trade_id = t.id AND ti.role='$role' AND ti.item_id=$itemId
 			WHERE t.npc_id=$npcId AND t.zone_short='$zoneEsc'
 			GROUP BY t.id, t.reward_exp, t.copper, t.silver, t.gold, t.platinum, t.reward_faction_flag, t.line_no,
-				t.give_copper, t.give_silver, t.give_gold, t.give_platinum
+				t.give_copper, t.give_silver, t.give_gold, t.give_platinum, t.effect_notes
 			ORDER BY t.line_no, t.id";
 		$tr = mysqli_query($db, $tq);
 		if ($tr && mysqli_num_rows($tr) > 0) {
@@ -243,6 +305,7 @@ function quest_print_item_trades($db, $itemId, $role) {
 				$tid = (int)$trade['id'];
 				$give = array_merge(quest_trade_item_links($db, $tid, 'give', $itemId), quest_trade_give_currency_parts($trade));
 				$rewards = array_merge(quest_trade_item_links($db, $tid, 'reward', $itemId), quest_trade_reward_extras($trade));
+				$spawnBits = quest_trade_spawn_link_parts($db, $npcId, $row['zone']);
 				echo "<li><strong>Give:</strong> " . ($give ? implode(', ', $give) : '(none resolved)');
 				echo " · <strong>Reward:</strong> ";
 				if ($rewards) {
@@ -251,6 +314,9 @@ function quest_print_item_trades($db, $itemId, $role) {
 					echo "not extracted — <a href='" . quest_npc_detail_url($npcId, $row['zone']) . "'>see quest details</a>";
 				} else {
 					echo "not extracted";
+				}
+				if (count($spawnBits) > 0) {
+					echo " · <strong>Spawns:</strong> " . implode(', ', $spawnBits);
 				}
 				echo "</li>";
 			}
@@ -265,6 +331,99 @@ function quest_print_item_trades($db, $itemId, $role) {
 	mysqli_free_result($res);
 }
 
+/**
+ * Encounters affiliated with an item via trade NPCs or encounter-member droppers.
+ * Returns list of {id, zone_short, encounter_key, display_name}.
+ */
+function quest_item_encounters($db, $itemId) {
+	global $tbquestitems, $tbquesttrade, $tbquesttradeitem, $tbquestencounter, $tbquestencountermember;
+	global $tblootdropentries, $tbloottableentries, $tbnpctypes, $hide_npc_id;
+
+	$out = array();
+	$itemId = (int)$itemId;
+	if ($itemId <= 0 || !quest_encounter_tables_ready($db)) {
+		return $out;
+	}
+	$npcIds = array();
+	if (quest_tables_ready($db) && !empty($tbquestitems)) {
+		$qi = mysqli_query($db, "SELECT DISTINCT npc_id FROM $tbquestitems WHERE item_id=$itemId AND npc_id>0");
+		while ($qi && ($row = mysqli_fetch_assoc($qi))) {
+			$npcIds[(int)$row['npc_id']] = true;
+		}
+		if ($qi) {
+			mysqli_free_result($qi);
+		}
+		if (!empty($tbquesttrade) && !empty($tbquesttradeitem)) {
+			$tq = mysqli_query($db, "SELECT DISTINCT t.npc_id FROM $tbquesttrade t
+				JOIN $tbquesttradeitem ti ON ti.trade_id=t.id AND ti.item_id=$itemId
+				WHERE t.npc_id>0");
+			while ($tq && ($row = mysqli_fetch_assoc($tq))) {
+				$npcIds[(int)$row['npc_id']] = true;
+			}
+			if ($tq) {
+				mysqli_free_result($tq);
+			}
+		}
+	}
+	// Encounter-member NPCs that drop this item.
+	if (!empty($tblootdropentries) && !empty($tbloottableentries) && !empty($tbnpctypes)) {
+		$lq = mysqli_query($db, "SELECT DISTINCT n.id AS npc_id
+			FROM $tblootdropentries lde
+			JOIN $tbloottableentries lte ON lte.lootdrop_id=lde.lootdrop_id
+			JOIN $tbnpctypes n ON n.loottable_id=lte.loottable_id
+			JOIN $tbquestencountermember m ON m.npc_id=n.id
+			WHERE lde.item_id=$itemId");
+		while ($lq && ($row = mysqli_fetch_assoc($lq))) {
+			$npcIds[(int)$row['npc_id']] = true;
+		}
+		if ($lq) {
+			mysqli_free_result($lq);
+		}
+	}
+	if (!empty($hide_npc_id)) {
+		foreach ($hide_npc_id as $hid) {
+			unset($npcIds[(int)$hid]);
+		}
+	}
+	if (count($npcIds) === 0) {
+		return $out;
+	}
+	$idList = implode(',', array_map('intval', array_keys($npcIds)));
+	$res = mysqli_query($db, "SELECT DISTINCT e.id, e.zone_short, e.encounter_key, e.display_name
+		FROM $tbquestencountermember m
+		JOIN $tbquestencounter e ON e.id=m.encounter_id
+		WHERE m.npc_id IN ($idList)
+		ORDER BY e.display_name, e.encounter_key");
+	$seen = array();
+	while ($res && ($row = mysqli_fetch_assoc($res))) {
+		$eid = (int)$row['id'];
+		if (isset($seen[$eid])) {
+			continue;
+		}
+		$seen[$eid] = true;
+		$out[] = $row;
+	}
+	if ($res) {
+		mysqli_free_result($res);
+	}
+	return $out;
+}
+
+function quest_print_item_encounters($db, $itemId) {
+	global $root_url;
+	$encs = quest_item_encounters($db, $itemId);
+	if (count($encs) === 0) {
+		return;
+	}
+	echo "<div class='item-quest-sources'><p><strong>Raid / encounter:</strong> ";
+	$bits = array();
+	foreach ($encs as $enc) {
+		$bits[] = '<a href="' . htmlspecialchars($root_url) . 'quests/zones.php?aZone=' . rawurlencode($enc['zone_short']) . '#encounter-' . (int)$enc['id'] . '">'
+			. htmlspecialchars($enc['display_name']) . '</a>';
+	}
+	echo implode(', ', $bits) . "</p></div>";
+}
+
 function quest_print_item_sources($db, $itemId) {
 	global $AllowQuestsNPC, $ItemQuestSource;
 
@@ -274,6 +433,7 @@ function quest_print_item_sources($db, $itemId) {
 	if (!quest_tables_ready($db)) {
 		return;
 	}
+	quest_print_item_encounters($db, $itemId);
 	quest_print_item_trades($db, $itemId, 'reward');
 	quest_print_item_trades($db, $itemId, 'give');
 }
@@ -610,7 +770,8 @@ function quest_synthesize_encounter_walkthrough($db, $encounterId) {
 	}
 	$trades = quest_encounter_member_trades($db, $zone, $tradeNpcIds);
 	if (count($trades) === 0) {
-		return $steps; // no player turn-ins → no breadcrumbs (miners, traps, …)
+		// Mechanic-only (death chains, timer adds) — no fort-raid turn-ins.
+		return quest_synthesize_mechanic_walkthrough($db, $encounterId, $zone, $allMembers, $root_url);
 	}
 
 	$winTrades = array();
@@ -642,7 +803,7 @@ function quest_synthesize_encounter_walkthrough($db, $encounterId) {
 
 	// If town had only chain rewards and rooted win exists, keep start as town chain only
 	if (count($startTrades) === 0 && count($winTrades) === 0) {
-		return $steps;
+		return quest_synthesize_mechanic_walkthrough($db, $encounterId, $zone, $allMembers, $root_url);
 	}
 
 	$startTrades = quest_order_trade_chain($startTrades);
@@ -682,6 +843,10 @@ function quest_synthesize_encounter_walkthrough($db, $encounterId) {
 		$html = quest_walkthrough_handin_html($db, (int)$t['npc_id'], $t['give_ids'], $t['reward_ids'], $root_url);
 		if (count($t['reward_ids']) === 0) {
 			$html .= $isFarm ? ' to start' : ' to start the raid';
+		}
+		$spawnBits = quest_trade_spawn_link_parts($db, (int)$t['npc_id'], $zone);
+		if (count($spawnBits) > 0) {
+			$html .= ' → spawns ' . implode(', ', $spawnBits);
 		}
 		$steps[] = $html;
 	}
@@ -795,6 +960,184 @@ function quest_encounter_npc_has_win_trade($winTrades, $npcId) {
 		}
 	}
 	return false;
+}
+
+/**
+ * Mechanic-only walkthrough: death→spawn chains + timer-add edges among encounter members.
+ * Does not invent signal/HP/wave narratives.
+ */
+function quest_synthesize_mechanic_walkthrough($db, $encounterId, $zone, $allMembers, $rootUrl = null) {
+	global $tbquestscriptedge, $tbquestdeathspawn, $root_url, $tbquestspawn;
+
+	if ($rootUrl === null) {
+		$rootUrl = $root_url;
+	}
+	$steps = array();
+	$encounterId = (int)$encounterId;
+	if ($encounterId <= 0 || count($allMembers) === 0) {
+		return $steps;
+	}
+	$memberIds = array_map('intval', array_keys($allMembers));
+	$memberSet = array_flip($memberIds);
+
+	// Trade→spawn for any member (e.g. Tahia) even without fort-raid classification.
+	foreach ($memberIds as $nid) {
+		$spawnBits = quest_trade_spawn_link_parts($db, $nid, $zone);
+		if (count($spawnBits) === 0) {
+			continue;
+		}
+		// Prefer naming the give item when a trade exists.
+		global $tbquesttrade, $tbquesttradeitem;
+		$giveIds = array();
+		if (!empty($tbquesttrade) && !empty($tbquesttradeitem)) {
+			$gq = mysqli_query($db, "SELECT ti.item_id FROM $tbquesttrade t
+				JOIN $tbquesttradeitem ti ON ti.trade_id=t.id AND ti.role='give'
+				WHERE t.npc_id=$nid AND t.zone_short='" . addslashes($zone) . "'
+				ORDER BY t.line_no, ti.ord LIMIT 8");
+			while ($gq && ($gr = mysqli_fetch_assoc($gq))) {
+				$giveIds[] = (int)$gr['item_id'];
+			}
+			if ($gq) {
+				mysqli_free_result($gq);
+			}
+		}
+		if (count($giveIds) > 0) {
+			$steps[] = quest_walkthrough_handin_html($db, $nid, $giveIds, array(), $rootUrl)
+				. ' → spawns ' . implode(', ', $spawnBits);
+		} else {
+			$steps[] = 'Turn-in to ' . quest_npc_link_html($nid, $rootUrl)
+				. ' spawns ' . implode(', ', $spawnBits);
+		}
+	}
+
+	// Death → spawn edges (script_edge preferred, else quest_death_spawn).
+	$deathEdges = array(); // from => [to, ...]
+	$eres = mysqli_query($db, "SELECT from_npc_id, to_npc_id FROM $tbquestscriptedge
+		WHERE encounter_id=$encounterId AND trigger_kind='death'
+		AND edge_kind IN ('spawn2','unique_spawn') AND to_npc_id>0
+		ORDER BY line_no, id");
+	while ($eres && ($er = mysqli_fetch_assoc($eres))) {
+		$frm = (int)$er['from_npc_id'];
+		$to = (int)$er['to_npc_id'];
+		if ($frm <= 0 || $to <= 0) {
+			continue;
+		}
+		if (!isset($memberSet[$frm]) && !isset($memberSet[$to])) {
+			continue;
+		}
+		$deathEdges[$frm][] = $to;
+	}
+	if ($eres) {
+		mysqli_free_result($eres);
+	}
+	if (count($deathEdges) === 0 && function_exists('quest_death_spawn_table_ready')
+		&& quest_death_spawn_table_ready($db) && !empty($tbquestdeathspawn)) {
+		$idList = implode(',', $memberIds);
+		$zq = ($zone !== '') ? " AND zone_short='" . addslashes($zone) . "'" : '';
+		$dres = mysqli_query($db, "SELECT source_npc_id, spawned_npc_id FROM $tbquestdeathspawn
+			WHERE (source_npc_id IN ($idList) OR spawned_npc_id IN ($idList)) $zq
+			ORDER BY source_npc_id, spawned_npc_id");
+		while ($dres && ($dr = mysqli_fetch_assoc($dres))) {
+			$frm = (int)$dr['source_npc_id'];
+			$to = (int)$dr['spawned_npc_id'];
+			if ($frm > 0 && $to > 0) {
+				$deathEdges[$frm][] = $to;
+			}
+		}
+		if ($dres) {
+			mysqli_free_result($dres);
+		}
+	}
+	foreach ($deathEdges as $frm => $tos) {
+		$deathEdges[$frm] = array_values(array_unique(array_map('intval', $tos)));
+	}
+
+	// Build linear chains: starts = nodes with death out-edge and no death in-edge among graph.
+	$hasIn = array();
+	foreach ($deathEdges as $frm => $tos) {
+		foreach ($tos as $to) {
+			$hasIn[$to] = true;
+		}
+	}
+	$starts = array();
+	foreach ($deathEdges as $frm => $tos) {
+		if (!isset($hasIn[$frm])) {
+			$starts[] = $frm;
+		}
+	}
+	if (count($starts) === 0 && count($deathEdges) > 0) {
+		$starts = array_keys($deathEdges);
+	}
+	$seenChainNpc = array();
+	foreach ($starts as $start) {
+		$chain = array($start);
+		$cur = $start;
+		$guard = 0;
+		while (isset($deathEdges[$cur]) && count($deathEdges[$cur]) === 1 && $guard < 32) {
+			$nxt = $deathEdges[$cur][0];
+			if (isset($seenChainNpc[$nxt]) || in_array($nxt, $chain, true)) {
+				break;
+			}
+			$chain[] = $nxt;
+			$cur = $nxt;
+			$guard++;
+		}
+		if (count($chain) < 2) {
+			continue;
+		}
+		foreach ($chain as $cid) {
+			$seenChainNpc[$cid] = true;
+		}
+		$links = array();
+		foreach ($chain as $cid) {
+			$links[] = quest_npc_link_html($cid, $rootUrl);
+		}
+		$steps[] = 'Progression: ' . implode(' → ', $links) . ' (on death)';
+	}
+	// Remaining one-hop deaths not in a chain
+	foreach ($deathEdges as $frm => $tos) {
+		if (isset($seenChainNpc[$frm]) && count($tos) === 1 && isset($seenChainNpc[$tos[0]])) {
+			continue;
+		}
+		foreach ($tos as $to) {
+			if (isset($seenChainNpc[$frm]) && isset($seenChainNpc[$to])) {
+				continue;
+			}
+			$steps[] = 'On death, ' . quest_npc_link_html($frm, $rootUrl)
+				. ' spawns ' . quest_npc_link_html($to, $rootUrl);
+			$seenChainNpc[$frm] = true;
+			$seenChainNpc[$to] = true;
+		}
+	}
+
+	// Timer spawn adds (not table_field wave candidates — concrete timer spawns).
+	$tres = mysqli_query($db, "SELECT from_npc_id, to_npc_id, trigger_detail, confidence FROM $tbquestscriptedge
+		WHERE encounter_id=$encounterId AND trigger_kind='timer'
+		AND edge_kind IN ('spawn2','unique_spawn') AND to_npc_id>0
+		AND confidence NOT IN ('table_field','choose_random')
+		ORDER BY line_no, id LIMIT 40");
+	$timerAdds = array();
+	while ($tres && ($tr = mysqli_fetch_assoc($tres))) {
+		$frm = (int)$tr['from_npc_id'];
+		$to = (int)$tr['to_npc_id'];
+		$key = $frm . '|' . $to;
+		if (isset($timerAdds[$key])) {
+			continue;
+		}
+		$timerAdds[$key] = true;
+		$detail = isset($tr['trigger_detail']) ? trim($tr['trigger_detail']) : '';
+		$bit = quest_npc_link_html($frm, $rootUrl) . ' periodically spawns '
+			. quest_npc_link_html($to, $rootUrl);
+		if ($detail !== '' && preg_match('/add/i', $detail)) {
+			$bit .= ' (timer "' . htmlspecialchars($detail) . '")';
+		}
+		$steps[] = $bit;
+	}
+	if ($tres) {
+		mysqli_free_result($tres);
+	}
+
+	return $steps;
 }
 
 /**
@@ -1648,9 +1991,9 @@ function quest_print_npc_event_spawns($db, $npcId, $zoneShort = '') {
 			);
 		}
 		$bySource[$sid][$nid]['coords'][] = array(
-			'x' => (float)$row['x'],
-			'y' => (float)$row['y'],
-			'z' => (float)$row['z'],
+			'x' => ($row['x'] === null || $row['x'] === '') ? null : (float)$row['x'],
+			'y' => ($row['y'] === null || $row['y'] === '') ? null : (float)$row['y'],
+			'z' => ($row['z'] === null || $row['z'] === '') ? null : (float)$row['z'],
 		);
 	}
 	mysqli_free_result($spawnRes);
@@ -1680,12 +2023,21 @@ function quest_print_npc_event_spawns($db, $npcId, $zoneShort = '') {
 			$count = count($info['coords']);
 			$ck = htmlspecialchars($info['call_kind'] ? $info['call_kind'] : 'spawn');
 			$coordBits = array();
+			$anyLiteral = false;
 			foreach ($info['coords'] as $c) {
+				if ($c['x'] === null || $c['x'] === '' || !isset($c['x'])) {
+					continue;
+				}
+				$anyLiteral = true;
 				$coordBits[] = '(' . round($c['y']) . ', ' . round($c['x']) . ', ' . round($c['z']) . ')';
 			}
 			$coordBits = array_unique($coordBits);
-			print "<li>" . quest_npc_link_html($nid, $root_url)
-				. " ×$count ($ck) at " . htmlspecialchars(implode('; ', $coordBits));
+			print "<li>" . quest_npc_link_html($nid, $root_url) . " ×$count ($ck)";
+			if ($anyLiteral && count($coordBits) > 0) {
+				print " at " . htmlspecialchars(implode('; ', $coordBits));
+			} else {
+				print " (dynamic location)";
+			}
 
 			if ($hasMoveTable) {
 				$zq = ($zoneShort !== '') ? " AND zone_short='" . addslashes($zoneShort) . "'" : '';

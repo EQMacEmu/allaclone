@@ -263,6 +263,10 @@ if ($tradeRes && mysqli_num_rows($tradeRes) > 0) {
 		print "<p><strong>Give:</strong> " . ($give ? implode(', ', $give) : '(none resolved)') . "</p>";
 		$rewards = array_merge(quest_trade_item_links($db, $tid, 'reward'), quest_trade_reward_extras($t));
 		print "<p><strong>Reward:</strong> " . ($rewards ? implode(', ', $rewards) : '(none extracted)') . "</p>";
+		$spawnBits = quest_trade_spawn_link_parts($db, $npc_id, $zone);
+		if (count($spawnBits) > 0) {
+			print "<p><strong>Spawns:</strong> " . implode(', ', $spawnBits) . "</p>";
+		}
 		$tradeHits = mysqli_query($db, "SELECT h.faction_id, h.delta, f.name AS faction_name
 			FROM $tbquestfactionhit h
 			LEFT JOIN $tbfactionlist f ON f.id=h.faction_id

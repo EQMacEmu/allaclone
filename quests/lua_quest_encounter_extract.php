@@ -199,8 +199,8 @@ function extract_control_ops_from_body($bodyText, $locals, $rel, $lineOffset) {
 			}
 		}
 
-		// Helper calls that may spawn waves (named functions, not eq.* / builtins)
-		if (preg_match_all('/(?<![.\w])([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)/', $line, $hm, PREG_SET_ORDER)) {
+		// Helper calls that may spawn (Foo() or Foo(a,b) — named functions, not eq.* / builtins)
+		if (preg_match_all('/(?<![.\w])([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)/', $line, $hm, PREG_SET_ORDER)) {
 			$skip = array(
 				'function' => 1, 'if' => 1, 'for' => 1, 'while' => 1, 'repeat' => 1,
 				'pairs' => 1, 'ipairs' => 1, 'tonumber' => 1, 'tostring' => 1,
@@ -216,6 +216,7 @@ function extract_control_ops_from_body($bodyText, $locals, $rel, $lineOffset) {
 				$ops[] = array(
 					'op' => 'helper_call',
 					'name' => $fname,
+					'args' => trim($hit[2]),
 					'line_no' => $lineNo,
 					'script_file' => $rel,
 				);
@@ -720,7 +721,8 @@ function extract_encounter_graph($text, $rel, &$hints = null) {
 					// Expand helper bodies up to 3 hops for spawn/wave harvest
 					if ($op['op'] === 'helper_call') {
 						$fname = $op['name'];
-						$hk = $fname . '|' . $depth;
+						$argStr = isset($op['args']) ? $op['args'] : '';
+						$hk = $fname . '|' . $argStr . '|' . $depth;
 						if (isset($helperExpanded[$hk]) || $depth > 3) {
 							continue;
 						}
@@ -729,12 +731,34 @@ function extract_encounter_graph($text, $rel, &$hints = null) {
 						if (preg_match($fnRe, $masked, $fm, PREG_OFFSET_CAPTURE)) {
 							$bodyInfo = extract_lua_function_body_at($masked, $fm[0][1]);
 							if ($bodyInfo !== null) {
-								$helperOps = extract_control_ops_from_body($bodyInfo[0], $locals, $rel, lua_offset_to_line($masked, $bodyInfo[1]) - 1);
+								$bound = $locals;
+								if ($argStr !== '' && function_exists('extract_lua_param_names') && function_exists('resolve_lua_int_token')) {
+									$params = extract_lua_param_names($masked, $bodyInfo[3], $bodyInfo[4]);
+									$argParts = preg_split('/\s*,\s*/', $argStr);
+									if ($argParts === false) {
+										$argParts = array();
+									}
+									for ($pi = 0; $pi < count($params); $pi++) {
+										if ($params[$pi] === null || !isset($argParts[$pi])) {
+											continue;
+										}
+										$v = resolve_lua_int_token($argParts[$pi], $locals);
+										if ($v !== null) {
+											$bound[$params[$pi]] = $v;
+										}
+									}
+								}
+								$helperOps = extract_control_ops_from_body($bodyInfo[0], $bound, $rel, lua_offset_to_line($masked, $bodyInfo[1]) - 1);
 								$hasDynamic = false;
 								foreach ($helperOps as $hop) {
 									if ($hop['op'] === 'spawn') {
+										$fromForSpawn = $npcId;
+										// Death→spawn via helper: attribute to the dying NPC, not governor.
+										if ($tk !== 'death' && $tk !== 'death_complete' && $governorId !== null) {
+											$fromForSpawn = $governorId;
+										}
 										$addEdge(array(
-											'from_npc_id' => $governorId !== null ? $governorId : $npcId,
+											'from_npc_id' => $fromForSpawn,
 											'to_npc_id' => (int)$hop['to_npc_id'],
 											'edge_kind' => $hop['call_kind'],
 											'trigger_kind' => $tk,
@@ -742,7 +766,7 @@ function extract_encounter_graph($text, $rel, &$hints = null) {
 											'call_kind' => $hop['call_kind'],
 											'x' => $hop['x'], 'y' => $hop['y'], 'z' => $hop['z'], 'heading' => $hop['heading'],
 											'confidence' => $hop['confidence'],
-											'line_no' => $hop['line_no'],
+											'line_no' => $op['line_no'],
 											'script_file' => $rel,
 										));
 									} elseif ($hop['op'] === 'spawn_dynamic') {

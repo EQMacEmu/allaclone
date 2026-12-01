@@ -101,16 +101,16 @@ CREATE TABLE IF NOT EXISTS `quest_say_branch` (
   KEY `keyword` (`keyword`)
 ) ENGINE=MyISAM DEFAULT CHARSET=latin1;
 
--- Literal eq.spawn2 / unique_spawn coords from zone scripts (quest-popped NPCs).
--- source_npc_id/event_kind set when the spawn sits in a trade (or similar) handler.
+-- eq.spawn2 / unique_spawn from zone scripts (quest-popped NPCs).
+-- Literal x/y/z when known; NULL when dynamic (GetX etc.). source_npc_id/event_kind for trade handlers.
 CREATE TABLE IF NOT EXISTS `quest_spawn` (
   `id` int(11) NOT NULL AUTO_INCREMENT,
   `zone_short` varchar(64) NOT NULL DEFAULT '',
   `npc_id` int(11) NOT NULL DEFAULT '0',
-  `x` double NOT NULL DEFAULT '0',
-  `y` double NOT NULL DEFAULT '0',
-  `z` double NOT NULL DEFAULT '0',
-  `heading` double NOT NULL DEFAULT '0',
+  `x` double DEFAULT NULL,
+  `y` double DEFAULT NULL,
+  `z` double DEFAULT NULL,
+  `heading` double DEFAULT NULL,
   `script_file` varchar(255) NOT NULL DEFAULT '',
   `line_no` int(11) NOT NULL DEFAULT '0',
   `call_kind` varchar(32) NOT NULL DEFAULT '',

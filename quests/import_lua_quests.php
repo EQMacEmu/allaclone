@@ -425,6 +425,20 @@ function ensure_live_schema($db) {
 		if (!isset($spawnHave['pathgrid'])) {
 			sql_or_die($db, "ALTER TABLE quest_spawn ADD COLUMN `pathgrid` int(11) NOT NULL DEFAULT '0'", "alter quest_spawn.pathgrid");
 		}
+		// Allow NULL coords for dynamic GetX trade/event spawns (match quest_death_spawn).
+		foreach (array('x', 'y', 'z', 'heading') as $coordCol) {
+			if (!isset($spawnHave[$coordCol])) {
+				continue;
+			}
+			$ci = mysqli_query($db, "SHOW COLUMNS FROM quest_spawn LIKE '$coordCol'");
+			$crow = $ci ? mysqli_fetch_assoc($ci) : null;
+			if ($ci) {
+				mysqli_free_result($ci);
+			}
+			if ($crow && stripos($crow['Null'], 'YES') === false) {
+				sql_or_die($db, "ALTER TABLE quest_spawn MODIFY COLUMN `$coordCol` double DEFAULT NULL", "alter quest_spawn.$coordCol nullable");
+			}
+		}
 	}
 }
 
@@ -547,7 +561,10 @@ function staging_counts($db) {
  */
 function merge_quest_spawn_row(&$spawnRows, $sp) {
 	$zn = isset($sp['zone_short']) ? $sp['zone_short'] : '';
-	$sk = $zn . '|' . $sp['npc_id'] . '|' . $sp['x'] . '|' . $sp['y'] . '|' . $sp['z'];
+	$xKey = (isset($sp['x']) && $sp['x'] !== null && $sp['x'] !== '') ? $sp['x'] : 'null';
+	$yKey = (isset($sp['y']) && $sp['y'] !== null && $sp['y'] !== '') ? $sp['y'] : 'null';
+	$zKey = (isset($sp['z']) && $sp['z'] !== null && $sp['z'] !== '') ? $sp['z'] : 'null';
+	$sk = $zn . '|' . $sp['npc_id'] . '|' . $xKey . '|' . $yKey . '|' . $zKey;
 	if (!isset($spawnRows[$sk])) {
 		if (!isset($sp['source_npc_id'])) {
 			$sp['source_npc_id'] = 0;
@@ -1210,10 +1227,11 @@ try {
 	foreach ($spawnRows as $sp) {
 		$zn = sql_escape($db, $sp['zone_short']);
 		$npcId = (int)$sp['npc_id'];
-		$x = (float)$sp['x'];
-		$y = (float)$sp['y'];
-		$z = (float)$sp['z'];
-		$h = (float)$sp['heading'];
+		if (!empty($sp['coords_dynamic']) || !isset($sp['x']) || $sp['x'] === null) {
+			$xyz = 'NULL,NULL,NULL,NULL';
+		} else {
+			$xyz = ((float)$sp['x']) . ',' . ((float)$sp['y']) . ',' . ((float)$sp['z']) . ',' . ((float)$sp['heading']);
+		}
 		$sf = sql_escape($db, substr($sp['script_file'], 0, 255));
 		$ln = (int)$sp['line_no'];
 		$ck = sql_escape($db, substr($sp['call_kind'], 0, 32));
@@ -1221,7 +1239,7 @@ try {
 		$ek = sql_escape($db, substr(isset($sp['event_kind']) ? $sp['event_kind'] : '', 0, 32));
 		$pg = isset($sp['pathgrid']) ? (int)$sp['pathgrid'] : 0;
 		sql_or_die($db, "INSERT INTO quest_spawn_stg (zone_short,npc_id,x,y,z,heading,script_file,line_no,call_kind,source_npc_id,event_kind,pathgrid)
-			VALUES ('$zn',$npcId,$x,$y,$z,$h,'$sf',$ln,'$ck',$src,'$ek',$pg)", "quest_spawn_stg");
+			VALUES ('$zn',$npcId,$xyz,'$sf',$ln,'$ck',$src,'$ek',$pg)", "quest_spawn_stg");
 		$stats['spawns']++;
 	}
 

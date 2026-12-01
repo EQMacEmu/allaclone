@@ -568,17 +568,17 @@ if ($npc["npc_spells_id"] > 0) {
 	}
 }
 
-if (function_exists('quest_npc_encounters') && function_exists('quest_encounter_tables_ready') && quest_encounter_tables_ready($db)) {
-	$encs = quest_npc_encounters($db, $id);
-	if (count($encs) > 0) {
-		print "<div class='list-wrapper'><p><strong>Raid / encounter:</strong> ";
-		$bits = array();
-		foreach ($encs as $enc) {
-			$bits[] = '<a href="' . htmlspecialchars($root_url) . 'quests/zones.php?aZone=' . rawurlencode($enc['zone_short']) . '#encounter-' . (int)$enc['id'] . '">'
-				. htmlspecialchars($enc['display_name']) . '</a>';
-		}
-		print implode(', ', $bits) . "</p></div>";
+if (function_exists('quest_print_npc_encounter_section') && function_exists('quest_encounter_tables_ready') && quest_encounter_tables_ready($db)) {
+	$encZone = '';
+	$encsForZone = function_exists('quest_npc_encounters') ? quest_npc_encounters($db, $id) : array();
+	if (count($encsForZone) > 0) {
+		$encZone = $encsForZone[0]['zone_short'];
+	} elseif (!empty($npc_map_short_name)) {
+		$encZone = $npc_map_short_name;
 	}
+	print "<div class='list-wrapper'>";
+	quest_print_npc_encounter_section($db, $id, $encZone);
+	print "</div>";
 }
 quest_print_npc_section($db, $id);
 

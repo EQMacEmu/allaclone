@@ -572,6 +572,42 @@ assert_true(isset($gridByNpc[116029]) && $gridByNpc[116029] === 18, 'ring8 ambus
 assert_true(isset($gridByNpc[116030]) && $gridByNpc[116030] === 19, 'ring8 ambush basher pathgrid 19');
 assert_true(isset($gridByNpc[116042]) && $gridByNpc[116042] === 0, 'ring8 archer spawn pathgrid 0');
 
+// Trade→spawn with GetX (dynamic) + literal in same turn-in
+$getxTrade = parse_lua_file($fixtures . '/trade_spawn_getx.lua', 'cazicthule/a_living_void.lua');
+assert_true(count($getxTrade['trades']) === 1, 'trade_spawn_getx extracts 1 turn-in');
+$getxSpawns = isset($getxTrade['trades'][0]['spawns']) ? $getxTrade['trades'][0]['spawns'] : array();
+assert_true(count($getxSpawns) === 2, 'trade_spawn_getx keeps GetX + literal spawn');
+$getxByNpc = array();
+foreach ($getxSpawns as $sp) {
+	$getxByNpc[(int)$sp['npc_id']] = $sp;
+}
+assert_true(isset($getxByNpc[48376]) && !empty($getxByNpc[48376]['coords_dynamic']) && $getxByNpc[48376]['x'] === null, 'GetX spawn null coords');
+assert_true(isset($getxByNpc[99902]) && empty($getxByNpc[99902]['coords_dynamic']) && (float)$getxByNpc[99902]['x'] === 10.0, 'literal trade spawn kept');
+assert_true(strpos($getxTrade['trades'][0]['effect_notes'], 'spawns npcs') !== false
+	|| strpos($getxTrade['trades'][0]['effect_notes'], 'spawns npc') !== false, 'trade effect_notes mentions spawns');
+
+// ActivateAvatar(args) → encounter script_edge spawn (not only quest_death_spawn)
+$dHelpEnc = parse_lua_file($fixtures . '/death_spawn_helper.lua', 'cazicthule/encounters/RingOfFear.lua');
+$helperSpawnEdges = 0;
+foreach ($dHelpEnc['script_edges'] as $e) {
+	if ($e['trigger_kind'] === 'death' && ($e['edge_kind'] === 'spawn2' || $e['edge_kind'] === 'unique_spawn')
+		&& ((int)$e['from_npc_id'] === 48001 || (int)$e['from_npc_id'] === 48003)
+		&& ((int)$e['to_npc_id'] === 48003 || (int)$e['to_npc_id'] === 48005)) {
+		$helperSpawnEdges++;
+	}
+}
+assert_true($helperSpawnEdges >= 2, 'ActivateAvatar helper args emit death→spawn script_edges');
+
+// Inline death-chain encounter (RingOfSlime-shaped) → script edges
+$slimeInline = parse_lua_file($fixtures . '/death_spawn_inline.lua', 'cazicthule/encounters/RingOfSlime.lua');
+$slimeDeathSpawns = 0;
+foreach ($slimeInline['script_edges'] as $e) {
+	if ($e['trigger_kind'] === 'death' && ($e['edge_kind'] === 'spawn2' || $e['edge_kind'] === 'unique_spawn')) {
+		$slimeDeathSpawns++;
+	}
+}
+assert_true($slimeDeathSpawns >= 3, 'inline death-chain encounter has death→spawn script_edges');
+
 fwrite(STDOUT, "\nLimitations (by design):\n");
 fwrite(STDOUT, "- Multiline check_turn_in / count_handed_item tables are not extracted.\n");
 fwrite(STDOUT, "- Variable item ids and ChooseRandom/math.random item rewards are not invented.\n");
