@@ -847,6 +847,82 @@ function quest_npc_id_list_html($ids, $rootUrl = null) {
 }
 
 /**
+ * Escape prose while linking "Name (id)" and bare potime NPC ids.
+ * Prefers npc_types for the id; falls back to spells.
+ */
+function quest_potimeb_format_html($text, $rootUrl = null) {
+	global $tbspells, $root_url;
+	if ($rootUrl === null) {
+		$rootUrl = isset($root_url) ? $root_url : '';
+	}
+	$text = (string)$text;
+	if ($text === '') {
+		return '';
+	}
+
+	$pattern = '/([A-Za-z][^()]{0,80}?)\s*\((\d{3,5})\)|\b((?:219|223)\d{3})\b/';
+	$out = '';
+	$offset = 0;
+	$len = strlen($text);
+	while (preg_match($pattern, $text, $m, PREG_OFFSET_CAPTURE, $offset)) {
+		$start = $m[0][1];
+		$match = $m[0][0];
+		if ($start > $offset) {
+			$out .= htmlspecialchars(substr($text, $offset, $start - $offset));
+		}
+
+		if (!empty($m[3][0])) {
+			$id = (int)$m[3][0];
+			$npcName = GetFieldByQuery('name', "SELECT name FROM npc_types WHERE id=$id");
+			if ($npcName !== null && $npcName !== '') {
+				$out .= quest_npc_link_html($id, $rootUrl);
+			} else {
+				$out .= htmlspecialchars($match);
+			}
+		} else {
+			$label = trim($m[1][0]);
+			$id = (int)$m[2][0];
+			$npcName = GetFieldByQuery('name', "SELECT name FROM npc_types WHERE id=$id");
+			if ($npcName !== null && $npcName !== '') {
+				$out .= quest_npc_link_html($id, $rootUrl);
+			} else {
+				$spellName = '';
+				if (!empty($tbspells)) {
+					$spellName = GetFieldByQuery('name', "SELECT name FROM $tbspells WHERE id=$id");
+				}
+				if ($spellName !== null && $spellName !== '') {
+					$out .= quest_spell_link_html($id, $rootUrl, $label !== '' ? $label : $spellName);
+				} else {
+					$out .= htmlspecialchars($match);
+				}
+			}
+		}
+		$offset = $start + strlen($match);
+	}
+	if ($offset < $len) {
+		$out .= htmlspecialchars(substr($text, $offset));
+	}
+	return $out;
+}
+
+/** NPC link that falls back to a note label when npc_types.name is blank. */
+function quest_potimeb_npc_link_html($npcId, $rootUrl = null, $fallbackLabel = null) {
+	global $root_url;
+	if ($rootUrl === null) {
+		$rootUrl = isset($root_url) ? $root_url : '';
+	}
+	$npcId = (int)$npcId;
+	$name = GetFieldByQuery('name', "SELECT name FROM npc_types WHERE id=$npcId");
+	$label = $name ? ReadableNpcName($name) : '';
+	if (trim($label) === '') {
+		$label = $fallbackLabel !== null && trim((string)$fallbackLabel) !== ''
+			? trim((string)$fallbackLabel)
+			: ("NPC $npcId");
+	}
+	return '<a href="' . htmlspecialchars($rootUrl) . 'npc.php?id=' . $npcId . '">' . htmlspecialchars($label) . '</a>';
+}
+
+/**
  * Print one potimeb trial/phase walkthrough block (for zone encounter cards).
  */
 function quest_print_potimeb_phase_walkthrough($db, $scriptFile, $opts = array()) {
@@ -878,21 +954,45 @@ function quest_print_potimeb_phase_walkthrough($db, $scriptFile, $opts = array()
 	return true;
 }
 
+/** Print ability rows with spell links (label is context only). */
+function quest_print_potimeb_abilities($abilities, $rootUrl = null) {
+	if (empty($abilities)) {
+		return;
+	}
+	print "<p><strong>Abilities</strong></p><ul class='quest-walkthrough-steps'>";
+	foreach ($abilities as $ab) {
+		$sid = isset($ab['spell_id']) ? (int)$ab['spell_id'] : 0;
+		$label = isset($ab['label']) ? $ab['label'] : '';
+		print "<li>";
+		if ($sid > 0) {
+			print quest_spell_link_html($sid, $rootUrl);
+			if ($label !== '') {
+				print " — " . quest_potimeb_format_html($label, $rootUrl);
+			}
+		} else {
+			print quest_potimeb_format_html($label, $rootUrl);
+		}
+		print "</li>";
+	}
+	print "</ul>";
+}
+
 /** Render a P1 trial body (steps, NPCs, HP, abilities). */
 function quest_print_potimeb_trial_body($trial, $rootUrl = null) {
 	if (!empty($trial['steps'])) {
 		print "<ol class='quest-walkthrough-steps'>";
 		foreach ($trial['steps'] as $step) {
-			print "<li>" . htmlspecialchars($step) . "</li>";
+			print "<li>" . quest_potimeb_format_html($step, $rootUrl) . "</li>";
 		}
 		print "</ol>";
 	}
 	if (!empty($trial['npcs'])) {
 		print "<p><strong>NPCs</strong></p><ul class='quest-walkthrough-steps'>";
 		foreach ($trial['npcs'] as $n) {
-			print "<li>" . quest_npc_link_html((int)$n['id'], $rootUrl);
-			if (!empty($n['note'])) {
-				print " — " . htmlspecialchars($n['note']);
+			$note = isset($n['note']) ? $n['note'] : '';
+			print "<li>" . quest_potimeb_npc_link_html((int)$n['id'], $rootUrl, $note);
+			if ($note !== '') {
+				print " — " . quest_potimeb_format_html($note, $rootUrl);
 			}
 			print "</li>";
 		}
@@ -901,30 +1001,13 @@ function quest_print_potimeb_trial_body($trial, $rootUrl = null) {
 	if (!empty($trial['hp_events'])) {
 		print "<p><strong>Health events</strong></p><ul class='quest-walkthrough-steps'>";
 		foreach ($trial['hp_events'] as $ev) {
-			print "<li>" . htmlspecialchars($ev['pct'] . '%: ' . $ev['text']) . "</li>";
+			print "<li>" . htmlspecialchars($ev['pct'] . '%: ') . quest_potimeb_format_html($ev['text'], $rootUrl) . "</li>";
 		}
 		print "</ul>";
 	}
-	if (!empty($trial['abilities'])) {
-		print "<p><strong>Abilities</strong></p><ul class='quest-walkthrough-steps'>";
-		foreach ($trial['abilities'] as $ab) {
-			$sid = isset($ab['spell_id']) ? (int)$ab['spell_id'] : 0;
-			$label = isset($ab['label']) ? $ab['label'] : '';
-			print "<li>";
-			if ($sid > 0) {
-				print quest_spell_link_html($sid, $rootUrl, $label);
-				if ($label !== '') {
-					print " — " . htmlspecialchars($label);
-				}
-			} else {
-				print htmlspecialchars($label);
-			}
-			print "</li>";
-		}
-		print "</ul>";
-	}
+	quest_print_potimeb_abilities(isset($trial['abilities']) ? $trial['abilities'] : array(), $rootUrl);
 	if (!empty($trial['shadow'])) {
-		print "<p class='quest-note'>Shadow / already-killed status clears loot (ClearItemList).</p>";
+		print "<p class='quest-note'>Shadow / already-killed status clears loot.</p>";
 	}
 }
 
@@ -935,12 +1018,12 @@ function quest_print_potimeb_trial_body($trial, $rootUrl = null) {
 function quest_print_potimeb_phase_body($phase, $rootUrl = null, $opts = array()) {
 	$compact = !empty($opts['compact']);
 	if (!empty($phase['summary'])) {
-		print "<p>" . htmlspecialchars($phase['summary']) . "</p>";
+		print "<p>" . quest_potimeb_format_html($phase['summary'], $rootUrl) . "</p>";
 	}
 	if (!empty($phase['steps'])) {
 		print "<ol class='quest-walkthrough-steps'>";
 		foreach ($phase['steps'] as $step) {
-			print "<li>" . htmlspecialchars($step) . "</li>";
+			print "<li>" . quest_potimeb_format_html($step, $rootUrl) . "</li>";
 		}
 		print "</ol>";
 	}
@@ -950,7 +1033,7 @@ function quest_print_potimeb_phase_body($phase, $rootUrl = null, $opts = array()
 			print "<details class='quest-potimeb-trial' id=\"" . htmlspecialchars($trial['id']) . "\">";
 			print "<summary>" . htmlspecialchars($trial['title']);
 			if (!empty($trial['boss_id'])) {
-				print " — " . quest_npc_link_html((int)$trial['boss_id'], $rootUrl);
+				print " — " . quest_potimeb_npc_link_html((int)$trial['boss_id'], $rootUrl, isset($trial['boss_name']) ? $trial['boss_name'] : null);
 			}
 			print "</summary>";
 			quest_print_potimeb_trial_body($trial, $rootUrl);
@@ -961,7 +1044,7 @@ function quest_print_potimeb_phase_body($phase, $rootUrl = null, $opts = array()
 		foreach ($phase['trials'] as $trial) {
 			print "<li>" . htmlspecialchars($trial['title']);
 			if (!empty($trial['boss_id'])) {
-				print ": " . quest_npc_link_html((int)$trial['boss_id'], $rootUrl);
+				print ": " . quest_potimeb_npc_link_html((int)$trial['boss_id'], $rootUrl, isset($trial['boss_name']) ? $trial['boss_name'] : null);
 			}
 			print "</li>";
 		}
@@ -972,7 +1055,7 @@ function quest_print_potimeb_phase_body($phase, $rootUrl = null, $opts = array()
 	if (!empty($phase['bosses'])) {
 		print "<p><strong>Named</strong></p><ul class='quest-walkthrough-steps'>";
 		foreach ($phase['bosses'] as $b) {
-			print "<li>" . quest_npc_link_html((int)$b['id'], $rootUrl);
+			print "<li>" . quest_potimeb_npc_link_html((int)$b['id'], $rootUrl, isset($b['name']) ? $b['name'] : null);
 			if (!empty($b['wing'])) {
 				print " <span class='quest-npc-meta'>(" . htmlspecialchars($b['wing']) . ")</span>";
 			}
@@ -992,11 +1075,12 @@ function quest_print_potimeb_phase_body($phase, $rootUrl = null, $opts = array()
 	if (!empty($phase['hp_events'])) {
 		print "<p><strong>Health events</strong></p><ul class='quest-walkthrough-steps'>";
 		foreach ($phase['hp_events'] as $ev) {
-			$line = (isset($ev['pct']) ? $ev['pct'] . '%: ' : '') . $ev['text'];
+			$prefix = isset($ev['pct']) ? htmlspecialchars($ev['pct'] . '%: ') : '';
+			$body = quest_potimeb_format_html($ev['text'], $rootUrl);
 			if (!empty($ev['npc_id'])) {
-				print "<li>" . quest_npc_link_html((int)$ev['npc_id'], $rootUrl) . " — " . htmlspecialchars($line) . "</li>";
+				print "<li>" . quest_potimeb_npc_link_html((int)$ev['npc_id'], $rootUrl) . " — " . $prefix . $body . "</li>";
 			} else {
-				print "<li>" . htmlspecialchars($line) . "</li>";
+				print "<li>" . $prefix . $body . "</li>";
 			}
 		}
 		print "</ul>";
@@ -1012,7 +1096,7 @@ function quest_print_potimeb_phase_body($phase, $rootUrl = null, $opts = array()
 				print "<br><span class='quest-npc-meta'>Trash: " . quest_npc_id_list_html($w['trash_ids'], $rootUrl) . "</span>";
 			}
 			if (!empty($w['note'])) {
-				print "<br><span class='quest-note'>" . htmlspecialchars($w['note']) . "</span>";
+				print "<br><span class='quest-note'>" . quest_potimeb_format_html($w['note'], $rootUrl) . "</span>";
 			}
 			print "</li>";
 		}
@@ -1022,13 +1106,13 @@ function quest_print_potimeb_phase_body($phase, $rootUrl = null, $opts = array()
 	if (!empty($phase['gods'])) {
 		foreach ($phase['gods'] as $god) {
 			print "<details class='quest-potimeb-god'>";
-			print "<summary>" . quest_npc_link_html((int)$god['id'], $rootUrl);
+			print "<summary>" . quest_potimeb_npc_link_html((int)$god['id'], $rootUrl, isset($god['name']) ? $god['name'] : null);
 			if (!empty($god['name'])) {
 				print " — " . htmlspecialchars($god['name']);
 			}
 			print "</summary>";
 			if (!empty($god['trash_note'])) {
-				print "<p>Trash unlock: " . htmlspecialchars($god['trash_note']);
+				print "<p>Trash unlock: " . quest_potimeb_format_html($god['trash_note'], $rootUrl);
 				if (!empty($god['trash_ids'])) {
 					print " (" . quest_npc_id_list_html($god['trash_ids'], $rootUrl) . ")";
 				}
@@ -1037,7 +1121,7 @@ function quest_print_potimeb_phase_body($phase, $rootUrl = null, $opts = array()
 			if (!empty($god['hp_events'])) {
 				print "<ul class='quest-walkthrough-steps'>";
 				foreach ($god['hp_events'] as $ev) {
-					print "<li>" . htmlspecialchars($ev['pct'] . '%: ' . $ev['text']) . "</li>";
+					print "<li>" . htmlspecialchars($ev['pct'] . '%: ') . quest_potimeb_format_html($ev['text'], $rootUrl) . "</li>";
 				}
 				print "</ul>";
 			}
@@ -1045,19 +1129,25 @@ function quest_print_potimeb_phase_body($phase, $rootUrl = null, $opts = array()
 				print "<p><strong>Stat ladder</strong></p><ul class='quest-walkthrough-steps'>";
 				foreach ($god['stat_ladder'] as $row) {
 					$bits = array('state ' . $row['state']);
-					foreach (array('mr', 'fr', 'cr', 'pr', 'dr', 'ac', 'atk', 'accuracy', 'min_hit', 'max_hit', 'special', 'note', 'phase_spell') as $k) {
+					foreach (array('mr', 'fr', 'cr', 'pr', 'dr', 'ac', 'atk', 'accuracy', 'min_hit', 'max_hit', 'special', 'note') as $k) {
 						if (isset($row[$k]) && $row[$k] !== '') {
 							$bits[] = $k . '=' . $row[$k];
 						}
 					}
-					print "<li>" . htmlspecialchars(implode(', ', $bits)) . "</li>";
+					$line = implode(', ', $bits);
+					if (!empty($row['phase_spell'])) {
+						$line .= ', phase_spell=';
+						print "<li>" . htmlspecialchars($line) . quest_potimeb_format_html($row['phase_spell'], $rootUrl) . "</li>";
+					} else {
+						print "<li>" . htmlspecialchars($line) . "</li>";
+					}
 				}
 				print "</ul>";
 			}
 			if (!empty($god['notes'])) {
 				print "<ul class='quest-walkthrough-steps'>";
 				foreach ($god['notes'] as $n) {
-					print "<li>" . htmlspecialchars($n) . "</li>";
+					print "<li>" . quest_potimeb_format_html($n, $rootUrl) . "</li>";
 				}
 				print "</ul>";
 			}
@@ -1068,9 +1158,10 @@ function quest_print_potimeb_phase_body($phase, $rootUrl = null, $opts = array()
 	if (!empty($phase['npcs'])) {
 		print "<p><strong>NPCs</strong></p><ul class='quest-walkthrough-steps'>";
 		foreach ($phase['npcs'] as $n) {
-			print "<li>" . quest_npc_link_html((int)$n['id'], $rootUrl);
-			if (!empty($n['note'])) {
-				print " — " . htmlspecialchars($n['note']);
+			$note = isset($n['note']) ? $n['note'] : '';
+			print "<li>" . quest_potimeb_npc_link_html((int)$n['id'], $rootUrl, $note);
+			if ($note !== '') {
+				print " — " . quest_potimeb_format_html($note, $rootUrl);
 			}
 			print "</li>";
 		}
@@ -1081,42 +1172,34 @@ function quest_print_potimeb_phase_body($phase, $rootUrl = null, $opts = array()
 		print "<p><strong>Quarm resist / AC states</strong></p><ul class='quest-walkthrough-steps'>";
 		foreach ($phase['stat_ladder'] as $row) {
 			$bits = array('state ' . $row['state']);
-			foreach (array('mr', 'fr', 'cr', 'pr', 'dr', 'ac', 'phase_spell') as $k) {
+			foreach (array('mr', 'fr', 'cr', 'pr', 'dr', 'ac') as $k) {
 				if (isset($row[$k])) {
 					$bits[] = $k . '=' . $row[$k];
 				}
 			}
-			print "<li>" . htmlspecialchars(implode(', ', $bits)) . "</li>";
-		}
-		print "</ul>";
-	}
-
-	if (!empty($phase['abilities']) && !$compact) {
-		print "<p><strong>Abilities</strong></p><ul class='quest-walkthrough-steps'>";
-		foreach ($phase['abilities'] as $ab) {
-			$sid = isset($ab['spell_id']) ? (int)$ab['spell_id'] : 0;
-			$label = isset($ab['label']) ? $ab['label'] : '';
-			print "<li>";
-			if ($sid > 0) {
-				print quest_spell_link_html($sid, $rootUrl, $label);
-			} else {
-				print htmlspecialchars($label);
+			print "<li>" . htmlspecialchars(implode(', ', $bits));
+			if (!empty($row['phase_spell'])) {
+				print "; phase: " . quest_potimeb_format_html($row['phase_spell'], $rootUrl);
 			}
 			print "</li>";
 		}
 		print "</ul>";
 	}
 
+	if (!empty($phase['abilities']) && !$compact) {
+		quest_print_potimeb_abilities($phase['abilities'], $rootUrl);
+	}
+
 	if (!empty($phase['notes'])) {
 		print "<ul class='quest-walkthrough-steps'>";
 		foreach ($phase['notes'] as $n) {
-			print "<li>" . htmlspecialchars($n) . "</li>";
+			print "<li>" . quest_potimeb_format_html($n, $rootUrl) . "</li>";
 		}
 		print "</ul>";
 	}
 
 	if (!empty($phase['shadow'])) {
-		print "<p class='quest-note'>Shadow / already-killed status may clear loot (ClearItemList).</p>";
+		print "<p class='quest-note'>Shadow / already-killed status may clear loot.</p>";
 	}
 }
 
@@ -1163,14 +1246,14 @@ function quest_print_potimeb_guide($db, $opts = array()) {
 	if (!empty($entry['requirements'])) {
 		print "<p><strong>Requirements</strong></p><ul class='quest-walkthrough-steps'>";
 		foreach ($entry['requirements'] as $r) {
-			print "<li>" . htmlspecialchars($r) . "</li>";
+			print "<li>" . quest_potimeb_format_html($r, $root) . "</li>";
 		}
 		print "</ul>";
 	}
 	if (!empty($entry['steps'])) {
 		print "<ol class='quest-walkthrough-steps'>";
 		foreach ($entry['steps'] as $s) {
-			print "<li>" . htmlspecialchars($s) . "</li>";
+			print "<li>" . quest_potimeb_format_html($s, $root) . "</li>";
 		}
 		print "</ol>";
 	}
@@ -1206,7 +1289,7 @@ function quest_print_potimeb_guide($db, $opts = array()) {
 	if (!empty($entry['notes'])) {
 		print "<ul class='quest-walkthrough-steps'>";
 		foreach ($entry['notes'] as $n) {
-			print "<li>" . htmlspecialchars($n) . "</li>";
+			print "<li>" . quest_potimeb_format_html($n, $root) . "</li>";
 		}
 		print "</ul>";
 	}

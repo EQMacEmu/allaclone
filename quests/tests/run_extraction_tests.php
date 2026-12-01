@@ -377,6 +377,8 @@ require_once dirname(__FILE__) . '/../manual_potimeb.php';
 assert_true(function_exists('potimeb_guide_catalog'), 'potimeb_guide_catalog defined');
 $pCat = potimeb_guide_catalog();
 assert_true(isset($pCat['entry']['dials']) && count($pCat['entry']['dials']) === 5, 'catalog entry has 5 dials');
+$reqBlob = implode(' ', $pCat['entry']['requirements']);
+assert_true(stripos($reqBlob, 'non-GM') === false, 'requirements omit non-GM wording');
 assert_true(count($pCat['phases']) === 6, 'catalog has 6 phases');
 $p1Trials = isset($pCat['phases'][0]['trials']) ? $pCat['phases'][0]['trials'] : array();
 assert_true(count($p1Trials) === 5, 'P1 has 5 trials');
