@@ -1049,6 +1049,224 @@ function extract_literal_quest_spawns($text, $rel) {
 	return $out;
 }
 
+/**
+ * Split a balanced (...) call's top-level comma-separated arguments.
+ */
+function lua_split_top_level_args($argText) {
+	$parts = array();
+	$len = strlen($argText);
+	$start = 0;
+	$depth = 0;
+	for ($i = 0; $i < $len; $i++) {
+		$ch = $argText[$i];
+		if ($ch === '"' || $ch === "'") {
+			$q = $ch;
+			$i++;
+			while ($i < $len) {
+				if ($argText[$i] === '\\') {
+					$i++;
+				} elseif ($argText[$i] === $q) {
+					break;
+				}
+				$i++;
+			}
+			continue;
+		}
+		if ($ch === '(' || $ch === '{' || $ch === '[') {
+			$depth++;
+		} elseif ($ch === ')' || $ch === '}' || $ch === ']') {
+			$depth--;
+		} elseif ($ch === ',' && $depth === 0) {
+			$parts[] = trim(substr($argText, $start, $i - $start));
+			$start = $i + 1;
+		}
+	}
+	$tail = trim(substr($argText, $start));
+	if ($tail !== '') {
+		$parts[] = $tail;
+	}
+	return $parts;
+}
+
+/**
+ * Resolve a spawn2 X or Y expression to a literal [min, max] range when it is
+ * math.random(a, b) inline or via a preceding local variable assignment.
+ * Rejects relative offsets like e.self:GetX() + math.random(-30, 30).
+ */
+function lua_resolve_random_coord_range($expr, $lines, $lineIdx) {
+	$expr = trim((string)$expr);
+	if ($expr === '') {
+		return null;
+	}
+	if (preg_match('/^math\.random\s*\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)$/i', $expr, $m)) {
+		$a = (float)$m[1];
+		$b = (float)$m[2];
+		return array(min($a, $b), max($a, $b));
+	}
+	if (!preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $expr)) {
+		return null;
+	}
+	$qVar = preg_quote($expr, '/');
+	$minIdx = max(0, $lineIdx - 20);
+	for ($j = $lineIdx - 1; $j >= $minIdx; $j--) {
+		$ln = trim($lines[$j]);
+		if (preg_match('/^\s*(?:local\s+)?function\b/i', $ln)) {
+			break;
+		}
+		if (preg_match('/^\s*(?:else|elseif)\b/i', $ln)) {
+			break;
+		}
+		// Dual assignment: [local] x, y = math.random(a, b), math.random(c, d)
+		if (preg_match('/^(?:local\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*,\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*math\.random\s*\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)\s*,\s*math\.random\s*\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)\s*;?$/i', $ln, $dm)) {
+			if ($dm[1] === $expr) {
+				$a = (float)$dm[3];
+				$b = (float)$dm[4];
+				return array(min($a, $b), max($a, $b));
+			}
+			if ($dm[2] === $expr) {
+				$a = (float)$dm[5];
+				$b = (float)$dm[6];
+				return array(min($a, $b), max($a, $b));
+			}
+		}
+		// Single assignment: [local] x = math.random(a, b)
+		if (preg_match('/^(?:local\s+)?' . $qVar . '\s*=\s*math\.random\s*\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)\s*;?$/i', $ln, $sm)) {
+			$a = (float)$sm[1];
+			$b = (float)$sm[2];
+			return array(min($a, $b), max($a, $b));
+		}
+		// Any other assignment to $expr invalidates earlier random assignments
+		if (preg_match('/^(?:local\s+)?' . $qVar . '\s*=/', $ln)) {
+			return null;
+		}
+	}
+	return null;
+}
+
+/**
+ * Bounded random-area eq.spawn2 / unique_spawn calls with literal math.random(min,max) X and Y.
+ * Covers inline math.random and preceding local x/y = math.random(...) assignments.
+ * Excludes relative offsets around dynamic entities (e.g. GetX() + math.random(...)).
+ */
+function extract_bounded_quest_spawns($text, $rel) {
+	$text = lua_mask_comments($text);
+	$locals = extract_lua_local_int_consts($text);
+	$flatArrays = extract_lua_local_int_arrays($text, $locals);
+	$text = str_replace(array("\r\n", "\r"), "\n", $text);
+	$lines = explode("\n", $text);
+	$out = array();
+	$seen = array();
+	$n = count($lines);
+	for ($i = 0; $i < $n; $i++) {
+		$line = $lines[$i];
+		if (!preg_match_all('/\b(?:eq\.|quest::)(spawn2|unique_spawn)\s*\(/i', $line, $matches, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
+			continue;
+		}
+		foreach ($matches as $m) {
+			$callKind = strtolower($m[1][0]);
+			$openPos = $m[0][1] + strlen($m[0][0]) - 1;
+			$depth = 0;
+			$closePos = -1;
+			$lineLen = strlen($line);
+			for ($p = $openPos; $p < $lineLen; $p++) {
+				$ch = $line[$p];
+				if ($ch === '(') {
+					$depth++;
+				} elseif ($ch === ')') {
+					$depth--;
+					if ($depth === 0) {
+						$closePos = $p;
+						break;
+					}
+				}
+			}
+			if ($closePos <= $openPos) {
+				continue;
+			}
+			$args = lua_split_top_level_args(substr($line, $openPos + 1, $closePos - $openPos - 1));
+			if (count($args) < 5) {
+				continue;
+			}
+			$xRange = lua_resolve_random_coord_range($args[3], $lines, $i);
+			$yRange = lua_resolve_random_coord_range($args[4], $lines, $i);
+			if ($xRange === null || $yRange === null) {
+				continue;
+			}
+			if ($xRange[0] == $xRange[1] && $yRange[0] == $yRange[1]) {
+				continue;
+			}
+			$npcArg = trim($args[0]);
+			$npcIds = array();
+			if (preg_match('/^(?:eq\.)?ChooseRandom\s*\((.*)\)$/i', $npcArg, $crm)) {
+				$ids = resolve_choose_random_npc_ids($crm[1], $locals, $flatArrays);
+				if ($ids !== null) {
+					$npcIds = $ids;
+				}
+			} elseif (preg_match('/^([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*math\.random\s*\([^)]*\)\s*\]$/i', $npcArg, $mrm)) {
+				if (isset($flatArrays[$mrm[1]])) {
+					$npcIds = $flatArrays[$mrm[1]];
+				}
+			} elseif (preg_match('/^([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*(\d+)\s*\]$/', $npcArg, $am)) {
+				$idx = (int)$am[2] - 1;
+				if (isset($flatArrays[$am[1]][$idx])) {
+					$npcIds = array((int)$flatArrays[$am[1]][$idx]);
+				}
+			} else {
+				$v = resolve_lua_int_token($npcArg, $locals);
+				if ($v !== null && $v > 0) {
+					$npcIds = array((int)$v);
+				}
+			}
+			if (count($npcIds) === 0) {
+				continue;
+			}
+			$pathgrid = 0;
+			$gridTok = trim($args[1]);
+			if (ctype_digit($gridTok)) {
+				$pathgrid = (int)$gridTok;
+			} elseif (isset($locals[$gridTok])) {
+				$pathgrid = (int)$locals[$gridTok];
+			}
+			if ($pathgrid < 0) {
+				$pathgrid = 0;
+			}
+			$z = null;
+			if (isset($args[5]) && preg_match('/^-?\d+(?:\.\d+)?$/', trim($args[5]))) {
+				$z = (float)trim($args[5]);
+			}
+			foreach ($npcIds as $npcId) {
+				$npcId = (int)$npcId;
+				if ($npcId <= 0) {
+					continue;
+				}
+				$key = $npcId . '|' . $xRange[0] . '|' . $xRange[1] . '|' . $yRange[0] . '|' . $yRange[1];
+				if (isset($seen[$key])) {
+					continue;
+				}
+				$seen[$key] = true;
+				$out[] = array(
+					'npc_id' => $npcId,
+					'x' => null,
+					'y' => null,
+					'z' => $z,
+					'heading' => null,
+					'min_x' => $xRange[0],
+					'max_x' => $xRange[1],
+					'min_y' => $yRange[0],
+					'max_y' => $yRange[1],
+					'pathgrid' => $pathgrid,
+					'script_file' => $rel,
+					'line_no' => $i + 1,
+					'call_kind' => $callKind,
+					'source_npc_id' => 0,
+					'event_kind' => '',
+				);
+			}
+		}
+	}
+	return $out;
+}
+
 /** Literal x,y,z[,h[,pause]] argument group for move calls. */
 function lua_literal_xyz_move_args_regex() {
 	return '(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)(?:\s*,\s*(-?\d+(?:\.\d+)?))?(?:\s*,\s*(true|false))?';

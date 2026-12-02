@@ -639,17 +639,38 @@ if (mysqli_num_rows($result) > 0) {
 }
 
 // Interactive map uses the first spawn zone found for this NPC (multi-zone NPCs: one map only).
+// Fall back to quest_spawn zone when an NPC only spawns via Lua script (point or bounded area).
+if ($npc_map_short_name === '' && !empty($tbquestspawn) && function_exists('quest_tables_ready') && quest_tables_ready($db)) {
+	$qz = @mysqli_query($db, "SELECT zone_short FROM $tbquestspawn WHERE npc_id=" . (int)$id
+		. " AND (x IS NOT NULL OR min_x IS NOT NULL) LIMIT 1");
+	if ($qz && ($qzrow = mysqli_fetch_assoc($qz)) && !empty($qzrow['zone_short'])) {
+		$npc_map_short_name = (string)$qzrow['zone_short'];
+	}
+	if ($qz) {
+		mysqli_free_result($qz);
+	}
+}
 if ($npc_map_short_name !== '' && map_txt_available($npc_map_short_name)) {
 	$mapInfo = fetch_npc_display_map_spawns($id, $npc_map_short_name);
-	if (count($mapInfo['points']) > 0) {
-		if ($mapInfo['source'] === 'quest') {
+	$all_paths = (isset($_GET['paths']) && $_GET['paths'] === 'all');
+	$pathing = fetch_npc_map_pathing($id, $npc_map_short_name, $all_paths);
+	$has_spawn_boxes = false;
+	foreach ($pathing['roamBoxes'] as $rb) {
+		if (!empty($rb['kind']) && $rb['kind'] === 'spawn_box') {
+			$has_spawn_boxes = true;
+			break;
+		}
+	}
+	if (count($mapInfo['points']) > 0 || $has_spawn_boxes) {
+		if (count($mapInfo['points']) === 0 && $has_spawn_boxes) {
+			print "<h3>Quest spawn area</h3>";
+			print "<p class='quest-note'>No static spawn point in this zone; NPC spawns randomly inside the highlighted script area.</p>";
+		} elseif ($mapInfo['source'] === 'quest') {
 			print "<h3>Quest spawn location</h3>";
 			print "<p class='quest-note'>No static spawn point in this zone; location taken from quest script spawn calls.</p>";
 		} else {
 			print "<h3>Spawn Map</h3>";
 		}
-		$all_paths = (isset($_GET['paths']) && $_GET['paths'] === 'all');
-		$pathing = fetch_npc_map_pathing($id, $npc_map_short_name, $all_paths);
 		$npc_paths_url = $root_url . 'npc.php?id=' . (int)$id;
 		$all_paths_url = $npc_paths_url . '&paths=all';
 		if (!empty($AllowQuestsNPC) && function_exists('quest_npc_detail_url') && function_exists('quest_tables_ready') && quest_tables_ready($db)) {

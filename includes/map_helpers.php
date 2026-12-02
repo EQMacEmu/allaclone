@@ -623,12 +623,22 @@ if (!function_exists('render_interactive_map')) {
 			if (!isset($box['min_x'], $box['max_x'], $box['min_y'], $box['max_y'])) {
 				continue;
 			}
-			$safe_roam[] = array(
+			$entry = array(
 				'min_x' => (float)$box['min_x'],
 				'max_x' => (float)$box['max_x'],
 				'min_y' => (float)$box['min_y'],
 				'max_y' => (float)$box['max_y'],
 			);
+			if (!empty($box['kind'])) {
+				$entry['kind'] = (string)$box['kind'];
+			}
+			if (!empty($box['label'])) {
+				$entry['label'] = (string)$box['label'];
+			}
+			if (!empty($box['npc_id'])) {
+				$entry['npc_id'] = (int)$box['npc_id'];
+			}
+			$safe_roam[] = $entry;
 		}
 
 		$path_count = is_array($path_points) ? count($path_points) : 0;
@@ -839,6 +849,7 @@ if (!function_exists('fetch_npc_quest_map_spawns')) {
 			FROM $tbquestspawn
 			WHERE npc_id = $npc_id
 			AND zone_short = '" . addslashes($zone_short) . "'
+			AND x IS NOT NULL AND y IS NOT NULL
 			LIMIT 256";
 		$result = mysqli_query($db, $query);
 		if (!$result) {
@@ -1489,6 +1500,7 @@ if (!function_exists('fetch_npc_event_cosspawn_points')) {
 		$srcList = implode(',', $sources);
 		$query = "SELECT npc_id, x, y, z FROM $tbquestspawn
 			WHERE zone_short='$escZone' AND source_npc_id IN ($srcList)
+			AND x IS NOT NULL AND y IS NOT NULL
 			ORDER BY npc_id, id LIMIT 256";
 		$result = mysqli_query($db, $query);
 		if (!$result) {
@@ -1575,15 +1587,68 @@ if (!function_exists('fetch_npc_quest_spawn_pathgrids')) {
 	}
 }
 
+if (!function_exists('fetch_npc_quest_spawn_boxes')) {
+	/**
+	 * Bounded random-area quest_spawn boxes (min_x/max_x/min_y/max_y) for an NPC in a zone.
+	 * @return array list of {min_x,max_x,min_y,max_y,kind:'spawn_box',npc_id,label}
+	 */
+	function fetch_npc_quest_spawn_boxes($npc_id, $zone_short)
+	{
+		global $db, $tbquestspawn;
+
+		$npc_id = (int)$npc_id;
+		$zone_short = preg_replace('/[^a-zA-Z0-9_]/', '', (string)$zone_short);
+		if ($npc_id <= 0 || $zone_short === '' || empty($tbquestspawn)) {
+			return array();
+		}
+		if (function_exists('quest_tables_ready') && !quest_tables_ready($db)) {
+			return array();
+		}
+		$res = @mysqli_query($db, "SELECT DISTINCT min_x, max_x, min_y, max_y
+			FROM $tbquestspawn
+			WHERE npc_id=$npc_id AND zone_short='" . addslashes($zone_short) . "'
+			AND min_x IS NOT NULL AND max_x IS NOT NULL
+			AND min_y IS NOT NULL AND max_y IS NOT NULL
+			LIMIT 32");
+		if (!$res) {
+			return array();
+		}
+		$label = '';
+		$name = GetFieldByQuery('name', 'SELECT name FROM npc_types WHERE id=' . $npc_id);
+		if ($name) {
+			$label = function_exists('ReadableNpcName') ? ReadableNpcName($name) : str_replace('_', ' ', $name);
+		} else {
+			$label = 'NPC ' . $npc_id;
+		}
+		$boxes = array();
+		while ($row = mysqli_fetch_assoc($res)) {
+			$boxes[] = array(
+				'min_x' => (float)$row['min_x'],
+				'max_x' => (float)$row['max_x'],
+				'min_y' => (float)$row['min_y'],
+				'max_y' => (float)$row['max_y'],
+				'kind' => 'spawn_box',
+				'npc_id' => $npc_id,
+				'label' => $label,
+			);
+		}
+		mysqli_free_result($res);
+		return $boxes;
+	}
+}
+
 if (!function_exists('fetch_npc_map_pathing')) {
 	/**
 	 * Paths + roam for an NPC map; optionally expand paths to all zone grids.
-	 * Merges spawn2 pathgrids, quest_spawn.pathgrid, and quest move_to polylines.
+	 * Merges spawn2 pathgrids, quest_spawn.pathgrid, bounded quest spawn boxes, and quest move_to polylines.
 	 * @return array{pathPoints: array, roamBoxes: array, allPaths: bool}
 	 */
 	function fetch_npc_map_pathing($npc_id, $zone_short, $all_zone_paths = false)
 	{
 		$roam = fetch_npc_map_roam_boxes($npc_id, $zone_short);
+		foreach (fetch_npc_quest_spawn_boxes($npc_id, $zone_short) as $sbox) {
+			$roam[] = $sbox;
+		}
 		$scriptPaths = fetch_npc_quest_move_paths($npc_id, $zone_short);
 		$questGrids = fetch_grid_path_points(
 			map_zone_id_number($zone_short),
@@ -1746,7 +1811,9 @@ if (!function_exists('map_merge_pathing_bags')) {
 					$rk = (isset($box['min_x']) ? $box['min_x'] : '') . '|'
 						. (isset($box['min_y']) ? $box['min_y'] : '') . '|'
 						. (isset($box['max_x']) ? $box['max_x'] : '') . '|'
-						. (isset($box['max_y']) ? $box['max_y'] : '');
+						. (isset($box['max_y']) ? $box['max_y'] : '') . '|'
+						. (isset($box['kind']) ? $box['kind'] : '') . '|'
+						. (isset($box['npc_id']) ? (int)$box['npc_id'] : '');
 					if (isset($roamSeen[$rk])) {
 						continue;
 					}
@@ -1860,14 +1927,19 @@ if (!function_exists('fetch_encounter_map_data')) {
 			mysqli_free_result($edgeRes);
 		}
 
-		// Literal quest_spawn rows from the encounter script file (helper bodies, etc.).
+		// Literal and bounded-area quest_spawn rows from the encounter script file (helper bodies, etc.).
+		$encSpawnBoxes = array();
 		if (!empty($tbquestspawn) && !empty($enc['script_file'])) {
 			$sf = addslashes($enc['script_file']);
-			$spRes = @mysqli_query($db, "SELECT npc_id, x, y, z FROM $tbquestspawn
+			$spRes = @mysqli_query($db, "SELECT npc_id, x, y, z, min_x, max_x, min_y, max_y FROM $tbquestspawn
 				WHERE zone_short='$escZone' AND script_file='$sf'
 				LIMIT 512");
 			while ($spRes && ($sr = mysqli_fetch_assoc($spRes))) {
 				$nid = (int)$sr['npc_id'];
+				if ($sr['min_x'] !== null && $sr['max_x'] !== null && $sr['min_y'] !== null && $sr['max_y'] !== null) {
+					$pathNpcIds[$nid] = true;
+					continue;
+				}
 				$role = isset($members[$nid]) ? $members[$nid] : 'member';
 				// Wave types only when they have concrete coords (this row).
 				$kind = ($role === 'escort' || $role === 'town' || $role === 'governor' || $role === 'boss')
@@ -1930,6 +2002,7 @@ if (!function_exists('fetch_npc_quest_spawn_map_points')) {
 			if ($hasSpawn) {
 				$fwd = mysqli_query($db, "SELECT npc_id, x, y, z FROM $tbquestspawn
 					WHERE zone_short='$escZone' AND source_npc_id=$npc_id
+					AND x IS NOT NULL AND y IS NOT NULL
 					ORDER BY npc_id, id LIMIT 256");
 				while ($fwd && ($row = mysqli_fetch_assoc($fwd))) {
 					$nid = (int)$row['npc_id'];

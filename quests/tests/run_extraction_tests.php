@@ -680,6 +680,20 @@ foreach ($rndEnc['script_edges'] as $e) {
 assert_true(isset($rndTargets[210466]) && isset($rndTargets[210465]) && $rndTargets[210466] === 'choose_random', 'ChooseRandom(ARR[1], ARR[2]) resolves array elements');
 assert_true(isset($rndTargets[154353]) && isset($rndTargets[154354]) && isset($rndTargets[154355]) && $rndTargets[154353] === 'table_field', 'ARR[math.random(N)] resolves flat array elements');
 
+// Bounded random spawn boxes (inline + local-var math.random; relative GetX() excluded)
+$boxList = extract_bounded_quest_spawns(file_get_contents($fixtures . '/bounded_spawn_boxes.lua'), 'templeveeshan/encounters/BoundedBoxes.lua');
+$boxesByNpc = array();
+foreach ($boxList as $b) {
+	$boxesByNpc[(int)$b['npc_id']][] = $b;
+}
+assert_true(isset($boxesByNpc[124156]) && count($boxesByNpc[124156]) === 1, 'Inline math.random dedupes identical boxes for local-const NPC');
+assert_true((float)$boxesByNpc[124156][0]['min_x'] === -782.0 && (float)$boxesByNpc[124156][0]['max_x'] === -695.0 && (float)$boxesByNpc[124156][0]['min_y'] === 468.0 && (float)$boxesByNpc[124156][0]['max_y'] === 555.0, 'Inline math.random bounds normalized');
+assert_true(isset($boxesByNpc[154360]) && isset($boxesByNpc[154361]), 'Inline math.random expands eq.ChooseRandom NPC targets');
+assert_true(isset($boxesByNpc[154353]) && isset($boxesByNpc[154354]), 'Inline math.random expands ARR[math.random(N)] NPC targets');
+assert_true(isset($boxesByNpc[210469]) && (float)$boxesByNpc[210469][0]['min_x'] === -1172.0 && (float)$boxesByNpc[210469][0]['max_y'] === 6069.0, 'Local-var x/y math.random bounds extracted');
+assert_true(isset($boxesByNpc[210470]) && (float)$boxesByNpc[210470][0]['min_x'] === 248.0 && (float)$boxesByNpc[210470][0]['max_x'] === 442.0 && (float)$boxesByNpc[210470][0]['min_y'] === -2412.0 && (float)$boxesByNpc[210470][0]['max_y'] === -2364.0, 'Dual-assign local x, y = math.random(...) bounds extracted');
+assert_true(!isset($boxesByNpc[207299]) && !isset($boxesByNpc[207300]), 'Relative e.self:GetX() + math.random(...) excluded from bounded boxes');
+
 fwrite(STDOUT, "\nLimitations (by design):\n");
 fwrite(STDOUT, "- Multiline check_turn_in / count_handed_item tables are not extracted.\n");
 fwrite(STDOUT, "- Variable item ids and ChooseRandom/math.random item rewards are not invented.\n");

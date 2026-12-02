@@ -580,6 +580,13 @@
     }
     for (var t = 0; t < this.spawnLabelNodes.length; t++) {
       var lab = this.spawnLabelNodes[t];
+      var boxAnchor = lab.getAttr('spawnBoxAnchor');
+      if (boxAnchor) {
+        var inv = 1 / stageScale;
+        lab.scale({ x: inv, y: inv });
+        lab.position({ x: boxAnchor.x + 6 * inv, y: boxAnchor.y + 6 * inv });
+        continue;
+      }
       var idx = lab.getAttr('spawnIndex');
       var pt = this.spawnPoints[idx];
       if (!pt) continue;
@@ -1657,6 +1664,7 @@
   AllacloneMap.prototype._drawRoamBoxes = function () {
     for (var i = 0; i < this.roamBoxes.length; i++) {
       var box = this.roamBoxes[i];
+      if (box && box.kind === 'spawn_box') continue;
       // DB min/max are loc axes; convert corners to canvas
       var x0 = -Number(box.max_x);
       var y0 = -Number(box.max_y);
@@ -1671,6 +1679,65 @@
         fill: 'rgba(22, 226, 245, 0.08)',
         strokeWidth: 4
       }));
+    }
+  };
+
+  AllacloneMap.prototype._drawSpawnBoxes = function () {
+    if (!this.spawnLayer || !this.roamBoxes || !this.roamBoxes.length) return;
+    var groups = {};
+    var order = [];
+    for (var i = 0; i < this.roamBoxes.length; i++) {
+      var box = this.roamBoxes[i];
+      if (!box || box.kind !== 'spawn_box') continue;
+      var x0 = -Number(box.max_x);
+      var y0 = -Number(box.max_y);
+      var x1 = -Number(box.min_x);
+      var y1 = -Number(box.min_y);
+      var rx = Math.min(x0, x1);
+      var ry = Math.min(y0, y1);
+      var rw = Math.abs(x1 - x0);
+      var rh = Math.abs(y1 - y0);
+      var key = rx + '|' + ry + '|' + rw + '|' + rh;
+      if (!groups[key]) {
+        groups[key] = { x: rx, y: ry, w: rw, h: rh, labels: [] };
+        order.push(key);
+      }
+      if (box.label && groups[key].labels.indexOf(box.label) < 0) {
+        groups[key].labels.push(box.label);
+      }
+    }
+    for (var j = 0; j < order.length; j++) {
+      var g = groups[order[j]];
+      this.spawnLayer.add(new Konva.Rect({
+        x: g.x,
+        y: g.y,
+        width: Math.max(g.w, 8),
+        height: Math.max(g.h, 8),
+        stroke: '#d97706',
+        fill: 'rgba(217, 119, 6, 0.14)',
+        strokeWidth: 2,
+        strokeScaleEnabled: false,
+        dash: [8, 5],
+        listening: false
+      }));
+      var text = 'Spawn area';
+      if (g.labels.length > 0) {
+        var shown = g.labels.slice(0, 2).join(', ');
+        if (g.labels.length > 2) shown += ' (+' + (g.labels.length - 2) + ')';
+        text = 'Spawn area: ' + shown;
+      }
+      var lbl = new Konva.Text({
+        x: g.x + 6,
+        y: g.y + 6,
+        text: text,
+        fontSize: 12,
+        fontStyle: 'bold',
+        fill: '#92400e',
+        listening: false
+      });
+      lbl.setAttr('spawnBoxAnchor', { x: g.x, y: g.y });
+      this.spawnLayer.add(lbl);
+      this.spawnLabelNodes.push(lbl);
     }
   };
 
@@ -1741,6 +1808,7 @@
       this.spawnAnim.stop();
       this.spawnAnim = null;
     }
+    this._drawSpawnBoxes();
     for (var i = 0; i < this.spawnPoints.length; i++) {
       var pt = this.spawnPoints[i];
       var style = this._spawnRingStyle(pt, i);
@@ -1791,15 +1859,26 @@
 
   AllacloneMap.prototype._fitView = function () {
     var target = emptyBounds();
-    if (this.fit === 'spawns' && this.spawnPoints.length > 0) {
+    if (this.fit === 'spawns') {
       for (var i = 0; i < this.spawnPoints.length; i++) {
         addToBounds(target, this.spawnPoints[i].x, this.spawnPoints[i].y);
       }
-      var cx = (target.minX + target.maxX) / 2;
-      var cy = (target.minY + target.maxY) / 2;
-      var half = MIN_SPAWN_FRAME / 2;
-      addToBounds(target, cx - half, cy - half);
-      addToBounds(target, cx + half, cy + half);
+      for (var b = 0; b < this.roamBoxes.length; b++) {
+        var box = this.roamBoxes[b];
+        if (box && box.kind === 'spawn_box') {
+          addToBounds(target, -Number(box.max_x), -Number(box.max_y));
+          addToBounds(target, -Number(box.min_x), -Number(box.min_y));
+        }
+      }
+      if (boundsValid(target)) {
+        var cx = (target.minX + target.maxX) / 2;
+        var cy = (target.minY + target.maxY) / 2;
+        var half = MIN_SPAWN_FRAME / 2;
+        addToBounds(target, cx - half, cy - half);
+        addToBounds(target, cx + half, cy + half);
+      } else if (boundsValid(this.bounds)) {
+        target = this.bounds;
+      }
     } else if (boundsValid(this.bounds)) {
       target = this.bounds;
     }
