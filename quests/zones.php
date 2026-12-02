@@ -250,6 +250,7 @@ if ($rows == 0 && count($encounters) === 0 && !$hasDeathSection) {
 				. "(for example flagging warders) are listed under <a href=\"#death-spawns\">Death spawn events</a>.</p>";
 		}
 		quest_print_encounter_walkthrough($db, $eid);
+		quest_print_encounter_death_location_spawns($db, $eid);
 		if (!quest_zone_skip_auto_spawn_map($aZone) && map_txt_available($aZone)) {
 			$encMap = fetch_encounter_map_data($eid, $aZone);
 			$encHasMap = count($encMap['spawnPoints']) > 0

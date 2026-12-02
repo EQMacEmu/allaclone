@@ -595,6 +595,138 @@ function extract_lua_tuple_tables($text, $locals = null) {
 }
 
 /**
+ * Parse a single flat named-field coordinate record like `{ x = 587, y = 1091, z = -75, h = 128, grid = 33 }`.
+ * Returns map of lowercase field => float/int, or null if it has neither x nor y.
+ */
+function lua_parse_named_coord_record($slice) {
+	$inner = trim(substr($slice, 1, -1));
+	if ($inner === '' || strpos($inner, '{') !== false) {
+		return null;
+	}
+	$rec = array();
+	if (preg_match_all('/\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(-?\d+(?:\.\d+)?)/', $inner, $fm, PREG_SET_ORDER)) {
+		foreach ($fm as $hit) {
+			$k = strtolower($hit[1]);
+			$v = strpos($hit[2], '.') !== false ? (float)$hit[2] : (int)$hit[2];
+			$rec[$k] = $v;
+		}
+	}
+	if (!isset($rec['x']) || !isset($rec['y'])) {
+		return null;
+	}
+	return $rec;
+}
+
+/**
+ * Extract named-field coordinate tables:
+ *   - single:  local SPHERE_SPAWN = { x = 587, y = 1091, z = -75, h = 128 }
+ *   - indexed: local SPAWNS = { { x = 1142, y = 42, z = 80.9, grid = 33 }, ... }
+ * Returns array('single' => name => rec, 'indexed' => name => 1-based list of rec).
+ */
+function extract_lua_named_coord_records($text) {
+	$text = lua_mask_comments($text);
+	$single = array();
+	$indexed = array();
+	if (!preg_match_all('/\blocal\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\{/s', $text, $m, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
+		return array('single' => $single, 'indexed' => $indexed);
+	}
+	foreach ($m as $hit) {
+		$name = $hit[1][0];
+		$bracePos = $hit[0][1] + strlen($hit[0][0]) - 1;
+		$slice = lua_slice_balanced($text, $bracePos);
+		if ($slice === null) {
+			continue;
+		}
+		$inner = substr($slice, 1, -1);
+		if (strpos($inner, '{') === false) {
+			$rec = lua_parse_named_coord_record($slice);
+			if ($rec !== null && !isset($single[$name])) {
+				$single[$name] = $rec;
+			}
+		} else {
+			$children = lua_extract_top_level_braces($inner);
+			$list = array();
+			$idx = 1;
+			foreach ($children as $child) {
+				$rec = lua_parse_named_coord_record($child);
+				if ($rec !== null) {
+					$list[$idx] = $rec;
+				}
+				$idx++;
+			}
+			if (count($list) > 0 && !isset($indexed[$name])) {
+				$indexed[$name] = $list;
+			}
+		}
+	}
+	return array('single' => $single, 'indexed' => $indexed);
+}
+
+/**
+ * Extract keyed nested spawn tables where keys resolve to NPC type IDs (>= 1000)
+ * and values are lists of numeric coordinate tuples, e.g. Fennin.lua:
+ *   local SPAWNS = { [1] = { [REAVER_TYPE] = { { -1621, -588, -166.625, 329 }, ... } } }
+ * Returns map tableName => list of array('npc_id' => int, 'row' => 1-based numeric tuple).
+ */
+function extract_lua_keyed_spawn_tables($text, $locals = null) {
+	$text = lua_mask_comments($text);
+	if ($locals === null) {
+		$locals = extract_lua_local_int_consts($text);
+	}
+	$map = array();
+	if (!preg_match_all('/\blocal\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\{/s', $text, $m, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
+		return $map;
+	}
+	foreach ($m as $hit) {
+		$name = $hit[1][0];
+		if (isset($map[$name])) {
+			continue;
+		}
+		$bracePos = $hit[0][1] + strlen($hit[0][0]) - 1;
+		$slice = lua_slice_balanced($text, $bracePos);
+		if ($slice === null) {
+			continue;
+		}
+		$inner = substr($slice, 1, -1);
+		if (strpos($inner, '[') === false || strpos($inner, '{') === false) {
+			continue;
+		}
+		$entries = array();
+		if (preg_match_all('/\[\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*\]\s*=\s*\{/s', $inner, $km, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
+			foreach ($km as $khit) {
+				$npcId = resolve_lua_int_token($khit[1][0], $locals);
+				if ($npcId === null || $npcId < 1000) {
+					continue;
+				}
+				$kBrace = $khit[0][1] + strlen($khit[0][0]) - 1;
+				$kSlice = lua_slice_balanced($inner, $kBrace);
+				if ($kSlice === null) {
+					continue;
+				}
+				$kInner = substr($kSlice, 1, -1);
+				if (strpos($kInner, '{') === false) {
+					continue;
+				}
+				$rowSlices = lua_extract_top_level_braces($kInner);
+				foreach ($rowSlices as $rs) {
+					if (strpos(substr($rs, 1, -1), '{') !== false) {
+						continue;
+					}
+					$row = lua_parse_tuple_row($rs, $locals);
+					if (count($row) >= 2 && (is_int($row[1]) || is_float($row[1])) && (is_int($row[2]) || is_float($row[2]))) {
+						$entries[] = array('npc_id' => (int)$npcId, 'row' => $row);
+					}
+				}
+			}
+		}
+		if (count($entries) > 0) {
+			$map[$name] = $entries;
+		}
+	}
+	return $map;
+}
+
+/**
  * Expand for k, var in ipairs/pairs(ARRAY) registrations into per-id bindings.
  * Supports both flat int arrays (var) and tuple-row tables (var[col]).
  */

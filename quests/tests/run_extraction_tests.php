@@ -664,8 +664,7 @@ foreach ($hohC['script_edges'] as $e) {
 	}
 }
 assert_true(isset($hohCCustTargets[211082]) && isset($hohCCustTargets[211074]) && isset($hohCCustTargets[211075]), 'Crazed Custodian spawns Miranda + 3D TRASH types');
-assert_true($hohCCustTargets[211074]['x'] === null && $hohCCustTargets[211074]['y'] === null, 'Crazed (0,0) sentinel coords kept null');
-assert_true((float)$hohCCustTargets[211075]['x'] === -2958.0 && (float)$hohCCustTargets[211075]['y'] === -1552.0, 'Crazed room 2 trash coords preserved');
+assert_true($hohCCustTargets[211074]['x'] === null && $hohCCustTargets[211074]['y'] === null, 'Crazed (0,0) sentinel coords kept null');assert_true((float)$hohCCustTargets[211075]['x'] === -2958.0 && (float)$hohCCustTargets[211075]['y'] === -1552.0, 'Crazed room 2 trash coords preserved');
 assert_true(count($hohCTrashToBoss) >= 2, 'Crazed trash death expands BOSSES[room] unique_spawn');
 assert_true(count($hohCBossToAlekson) === 2, 'Crazed bosses expand EventSuccess -> Alekson2');
 
@@ -693,6 +692,49 @@ assert_true(isset($boxesByNpc[154353]) && isset($boxesByNpc[154354]), 'Inline ma
 assert_true(isset($boxesByNpc[210469]) && (float)$boxesByNpc[210469][0]['min_x'] === -1172.0 && (float)$boxesByNpc[210469][0]['max_y'] === 6069.0, 'Local-var x/y math.random bounds extracted');
 assert_true(isset($boxesByNpc[210470]) && (float)$boxesByNpc[210470][0]['min_x'] === 248.0 && (float)$boxesByNpc[210470][0]['max_x'] === 442.0 && (float)$boxesByNpc[210470][0]['min_y'] === -2412.0 && (float)$boxesByNpc[210470][0]['max_y'] === -2364.0, 'Dual-assign local x, y = math.random(...) bounds extracted');
 assert_true(!isset($boxesByNpc[207299]) && !isset($boxesByNpc[207300]), 'Relative e.self:GetX() + math.random(...) excluded from bounded boxes');
+
+// Table-driven encounter spawn coordinates (var aliases, multi-row dedupe, keyed nested, named record, coord-only loop, Xegony WAVES[roll][col])
+$tcEnc = parse_lua_file($fixtures . '/encounter_table_coords.lua', 'hohonora/encounters/TableCoords.lua');
+$tcByNpc = array();
+foreach ($tcEnc['script_edges'] as $e) {
+	if ($e['edge_kind'] === 'spawn2' || $e['edge_kind'] === 'unique_spawn') {
+		$tcByNpc[(int)$e['to_npc_id']][] = $e;
+	}
+}
+// (0,0) row is kept as a separate null-coord edge (no longer suppressed); the two explicit rows stay concrete.
+$tcConcrete211074 = array_values(array_filter($tcByNpc[211074], function ($e) { return $e['x'] !== null; }));
+assert_true(isset($tcByNpc[211074]) && count($tcByNpc[211074]) === 3 && count($tcConcrete211074) === 2, 'Crazed mobx=t2[2]: 2 explicit coords + 1 kept null (0,0) row');
+assert_true((float)$tcConcrete211074[0]['x'] === -2704.0 && (float)$tcConcrete211074[1]['x'] === -2914.0, 'Crazed multi-row distinct x coords preserved');
+assert_true(isset($tcByNpc[217077]) && count($tcByNpc[217077]) === 2 && (float)$tcByNpc[217077][0]['x'] === -588.0 && (float)$tcByNpc[217077][0]['y'] === -1621.0, 'Fennin keyed nested SPAWNS l[2], l[1], l[3] extracted');
+assert_true(isset($tcByNpc[217054]) && (float)$tcByNpc[217054][0]['x'] === -1504.0 && (float)$tcByNpc[217054][0]['y'] === -930.0, 'Fennin phase 4 boss extracted from keyed SPAWNS');
+assert_true(isset($tcByNpc[48371]) && (float)$tcByNpc[48371][0]['x'] === 587.0 && (float)$tcByNpc[48371][0]['y'] === 1091.0 && (float)$tcByNpc[48371][0]['z'] === -70.0, 'RingOfFear SPHERE_SPAWN.x/.y/.z+5 extracted');
+assert_true(isset($tcByNpc[210473]) && count($tcByNpc[210473]) === 2 && (float)$tcByNpc[210473][0]['x'] === -100.0 && (float)$tcByNpc[210473][1]['x'] === -150.0, 'Drornok coord-only loop + ChooseRandom extracts all coords');
+assert_true(isset($tcByNpc[215416]) && (float)$tcByNpc[215416][0]['x'] === -534.0 && (float)$tcByNpc[215416][0]['y'] === 268.0, 'Xegony WAVES[roll][col] local var aliases extracted');
+
+// Full real Crazed.lua: Custodian death (StartEvent) must yield all 18 spawns:
+// 15 with coordinates + 3 (0,0) sentinels flagged death_location (2 separate CRAZED2 rows kept).
+$crazedFull = parse_lua_file($fixtures . '/encounter_hoha_crazed_full.lua', 'hohonora/encounters/Crazed.lua');
+$custSpawns = array();
+foreach ($crazedFull['script_edges'] as $e) {
+	if ((int)$e['from_npc_id'] === 211078 && $e['trigger_kind'] === 'death' && $e['edge_kind'] === 'spawn2') {
+		$custSpawns[] = $e;
+	}
+}
+$custConcrete = 0;
+$custDeathLoc = array();
+foreach ($custSpawns as $e) {
+	if ($e['x'] !== null && $e['y'] !== null) {
+		$custConcrete++;
+	}
+	if ($e['confidence'] === 'death_location') {
+		$custDeathLoc[(int)$e['to_npc_id']] = isset($custDeathLoc[(int)$e['to_npc_id']]) ? $custDeathLoc[(int)$e['to_npc_id']] + 1 : 1;
+	}
+}
+assert_true(count($custSpawns) === 18, 'Custodian death yields 18 spawn edges (Miranda, Ydira, 16 trash)');
+assert_true($custConcrete === 15, 'Custodian death: 15 spawns have concrete coordinates');
+assert_true(array_sum($custDeathLoc) === 3, 'Custodian death: 3 (0,0) sentinels flagged death_location');
+assert_true(isset($custDeathLoc[211074]) && $custDeathLoc[211074] === 1 && isset($custDeathLoc[211118]) && $custDeathLoc[211118] === 2, 'sentinels: 1 CRAZED1 + 2 separate CRAZED2 rows (not merged)');
+assert_true(count(array_filter($custSpawns, function ($e) { return $e['x'] === null; })) === 3, 'death_location sentinels keep null coords (no map points)');
 
 fwrite(STDOUT, "\nLimitations (by design):\n");
 fwrite(STDOUT, "- Multiline check_turn_in / count_handed_item tables are not extracted.\n");

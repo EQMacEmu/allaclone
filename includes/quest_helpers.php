@@ -1791,6 +1791,50 @@ function quest_print_encounter_walkthrough($db, $encounterId) {
 	return true;
 }
 
+/**
+ * Death-location spawns (confidence death_location): scripted spawns at the trigger NPC's
+ * death position. The exact position is not stored, so they are listed, not mapped.
+ */
+function quest_print_encounter_death_location_spawns($db, $encounterId) {
+	global $tbquestscriptedge, $root_url;
+	$encounterId = (int)$encounterId;
+	if ($encounterId <= 0 || empty($tbquestscriptedge)) {
+		return false;
+	}
+	$res = mysqli_query($db, "SELECT from_npc_id, to_npc_id, COUNT(*) AS c FROM $tbquestscriptedge
+		WHERE encounter_id=$encounterId AND confidence='death_location'
+		GROUP BY from_npc_id, to_npc_id ORDER BY from_npc_id, to_npc_id LIMIT 128");
+	if (!$res) {
+		return false;
+	}
+	$byFrom = array();
+	while ($r = mysqli_fetch_assoc($res)) {
+		$byFrom[(int)$r['from_npc_id']][] = array('to' => (int)$r['to_npc_id'], 'c' => (int)$r['c']);
+	}
+	mysqli_free_result($res);
+	if (count($byFrom) === 0) {
+		return false;
+	}
+	print "<div class='quest-encounter-death-location'>";
+	print "<p class='quest-note'>Spawns at the trigger NPC's death location. The exact position is not stored, so these are listed here and not placed on the map.</p>";
+	print "<ul class='quest-npc-list'>";
+	foreach ($byFrom as $fromId => $items) {
+		$total = 0;
+		foreach ($items as $it) {
+			$total += $it['c'];
+		}
+		print "<li>When " . quest_npc_link_html($fromId, $root_url) . " dies: <strong>$total</strong> spawns";
+		print "<ul>";
+		foreach ($items as $it) {
+			$times = $it['c'] > 1 ? ' x' . $it['c'] : '';
+			print "<li>" . quest_npc_link_html($it['to'], $root_url) . $times . "</li>";
+		}
+		print "</ul></li>";
+	}
+	print "</ul></div>";
+	return true;
+}
+
 /** Human-readable one-line summary for a script edge. */
 function quest_script_edge_summary($edge) {
 	$trig = $edge['trigger_kind'];

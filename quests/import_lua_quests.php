@@ -816,7 +816,7 @@ function attach_trades_to_npc(&$npcRows, $key, $trades) {
  * Collect encounter identity, members, and script edges from a parse result.
  * Primary members (non-wave_type) get quest_npc rows when present in npc_types.
  */
-function collect_encounter_rows(&$encounterRows, &$scriptEdgeRows, &$npcRows, $zn, $parsed, $npcMaps, $zoneIds, $spawnZones, $scriptRel) {
+function collect_encounter_rows(&$encounterRows, &$scriptEdgeRows, &$npcRows, &$spawnRows, $zn, $parsed, $npcMaps, $zoneIds, $spawnZones, $scriptRel) {
 	if (empty($parsed['encounter']) || empty($parsed['encounter']['encounter_key'])) {
 		return;
 	}
@@ -855,6 +855,31 @@ function collect_encounter_rows(&$encounterRows, &$scriptEdgeRows, &$npcRows, $z
 		$row['zone_short'] = $zn;
 		$row['encounter_key'] = $enc['encounter_key'];
 		$scriptEdgeRows[] = $row;
+
+		// Mirror concrete-coord encounter spawn edges into quest_spawn so npc.php and
+		// quests/index.php show table-driven encounter spawns too.
+		if (($edge['edge_kind'] === 'spawn2' || $edge['edge_kind'] === 'unique_spawn')
+			&& !empty($edge['to_npc_id'])
+			&& isset($edge['x']) && $edge['x'] !== null
+			&& isset($edge['y']) && $edge['y'] !== null) {
+			$toId = (int)$edge['to_npc_id'];
+			if (isset($npcMaps['by_id'][$toId]) && npc_in_zone($toId, $zn, $zoneIds, $spawnZones)) {
+				merge_quest_spawn_row($spawnRows, array(
+					'zone_short' => $zn,
+					'npc_id' => $toId,
+					'x' => (float)$edge['x'],
+					'y' => (float)$edge['y'],
+					'z' => isset($edge['z']) && $edge['z'] !== null ? (float)$edge['z'] : 0.0,
+					'heading' => isset($edge['heading']) && $edge['heading'] !== null ? (float)$edge['heading'] : 0.0,
+					'script_file' => isset($edge['script_file']) ? $edge['script_file'] : $scriptRel,
+					'line_no' => isset($edge['line_no']) ? (int)$edge['line_no'] : 0,
+					'call_kind' => $edge['edge_kind'],
+					'source_npc_id' => !empty($edge['from_npc_id']) ? (int)$edge['from_npc_id'] : 0,
+					'event_kind' => isset($edge['trigger_kind']) ? (string)$edge['trigger_kind'] : '',
+					'pathgrid' => 0,
+				));
+			}
+		}
 	}
 }
 
@@ -939,7 +964,7 @@ foreach ($zones as $zone) {
 				continue;
 			}
 			if ($hasEncounter) {
-				collect_encounter_rows($encounterRows, $scriptEdgeRows, $npcRows, $zn, $parsed, $npcMaps, $zoneIds, $spawnZones, $file['rel']);
+				collect_encounter_rows($encounterRows, $scriptEdgeRows, $npcRows, $spawnRows, $zn, $parsed, $npcMaps, $zoneIds, $spawnZones, $file['rel']);
 			}
 			foreach ($namedTargets as $npcId => $meta) {
 				$key = ensure_quest_npc_row($npcRows, $zn, $npcId, $meta, $file['rel']);
@@ -973,7 +998,7 @@ foreach ($zones as $zone) {
 		// Classic scripts: stem + register_npc_event ids share file content.
 		$targets = resolve_script_npcs($file['stem'], $zn, $parsed['registered_npc_ids'], $npcMaps, $zoneIds, $spawnZones);
 		if ($hasEncounter) {
-			collect_encounter_rows($encounterRows, $scriptEdgeRows, $npcRows, $zn, $parsed, $npcMaps, $zoneIds, $spawnZones, $file['rel']);
+			collect_encounter_rows($encounterRows, $scriptEdgeRows, $npcRows, $spawnRows, $zn, $parsed, $npcMaps, $zoneIds, $spawnZones, $file['rel']);
 		}
 		if (count($targets) === 0 && count($deathEdges) === 0 && !$hasEncounter) {
 			if (ctype_digit($file['stem']) || count($parsed['registered_npc_ids']) > 0) {

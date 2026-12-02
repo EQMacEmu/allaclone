@@ -114,30 +114,193 @@ function resolve_body_table_rows_for_var($lines, $upToIdx, $varName, $tupleTable
 }
 
 /**
- * Resolve a spawn2 coordinate expression (literal number or var[col] from a tuple row).
+ * Scan preceding lines in a function body for simple local-variable aliases to
+ * tuple-row columns:
+ *   - row_col:   mobx = t2[2]             => row_col['mobx'] = {row_var:'t2', col:2}
+ *   - table_col: namedType = WAVES[r][1]  => table_col['namedType'] = {table:'WAVES', col:1}
  */
-function resolve_spawn_coord_expr($expr, $varName, $row) {
+function resolve_body_var_row_aliases($lines, $upToIdx) {
+	$rowCol = array();
+	$tableCol = array();
+	for ($j = 0; $j < $upToIdx; $j++) {
+		$ln = $lines[$j];
+		if (preg_match('/(?:^|[^A-Za-z0-9_])(?:local\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*[^\[\]]+\s*\]\s*\[\s*(\d+)\s*\]/', $ln, $tm)) {
+			$tableCol[$tm[1]] = array('table' => $tm[2], 'col' => (int)$tm[3]);
+		} elseif (preg_match('/(?:^|[^A-Za-z0-9_])(?:local\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*(\d+)\s*\]/', $ln, $rm)) {
+			$rowCol[$rm[1]] = array('row_var' => $rm[2], 'col' => (int)$rm[3]);
+		}
+	}
+	return array('row_col' => $rowCol, 'table_col' => $tableCol);
+}
+
+/**
+ * Resolve a spawn2 coordinate expression (literal number, var[col], aliased local var, or RECORD.field).
+ */
+function resolve_spawn_coord_expr($expr, $varName, $row, $varAliases = array(), $tableName = '', $namedRecords = array()) {
 	$expr = trim((string)$expr);
 	if ($expr === '') {
 		return null;
 	}
+	// Strip simple trailing arithmetic like "+ 5" or "* 0.7" on a field/col expression
+	$addOffset = 0.0;
+	if (preg_match('/^([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*|\[\s*\d+\s*\])?)\s*([+-])\s*(\d+(?:\.\d+)?)$/', $expr, $om)) {
+		$expr = trim($om[1]);
+		$addOffset = ($om[2] === '-' ? -1.0 : 1.0) * (float)$om[3];
+	} elseif (preg_match('/^([A-Za-z_][A-Za-z0-9_]*\[\s*\d+\s*\])\s*\*\s*(\d+(?:\.\d+)?)$/', $expr, $mm)) {
+		$base = resolve_spawn_coord_expr($mm[1], $varName, $row, $varAliases, $tableName, $namedRecords);
+		return $base !== null ? $base * (float)$mm[2] : null;
+	}
 	if (preg_match('/^-?\d+(?:\.\d+)?$/', $expr)) {
-		return (float)$expr;
+		return (float)$expr + $addOffset;
 	}
 	if ($varName !== '' && is_array($row)
 		&& preg_match('/^' . preg_quote($varName, '/') . '\s*\[\s*(\d+)\s*\]$/', $expr, $cm)) {
 		$c = (int)$cm[1];
 		if (isset($row[$c]) && (is_int($row[$c]) || is_float($row[$c]))) {
-			return (float)$row[$c];
+			return (float)$row[$c] + $addOffset;
+		}
+	}
+	if (is_array($row) && preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $expr)) {
+		if ($varName !== '' && isset($varAliases['row_col'][$expr])
+			&& $varAliases['row_col'][$expr]['row_var'] === $varName) {
+			$c = (int)$varAliases['row_col'][$expr]['col'];
+			if (isset($row[$c]) && (is_int($row[$c]) || is_float($row[$c]))) {
+				return (float)$row[$c] + $addOffset;
+			}
+		}
+		if ($tableName !== '' && isset($varAliases['table_col'][$expr])
+			&& $varAliases['table_col'][$expr]['table'] === $tableName) {
+			$c = (int)$varAliases['table_col'][$expr]['col'];
+			if (isset($row[$c]) && (is_int($row[$c]) || is_float($row[$c]))) {
+				return (float)$row[$c] + $addOffset;
+			}
+		}
+	}
+	if (is_array($namedRecords) && preg_match('/^([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)$/', $expr, $fm)) {
+		$rec = $fm[1];
+		$fld = strtolower($fm[2]);
+		if (isset($namedRecords[$rec][$fld]) && (is_int($namedRecords[$rec][$fld]) || is_float($namedRecords[$rec][$fld]))) {
+			return (float)$namedRecords[$rec][$fld] + $addOffset;
 		}
 	}
 	return null;
 }
 
 /**
+ * Helper: find if an expression references a coord-only loop var `coords[idx]` and return
+ * array($coordVar, $rows) if $coordVar traces to a tuple table in the body.
+ */
+function resolve_coord_loop_for_expr($lines, $upToIdx, $expr, $tupleTables) {
+	if (preg_match('/^([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*\d+\s*\]$/', trim((string)$expr), $cm)) {
+		$cvar = $cm[1];
+		$rows = resolve_body_table_rows_for_var($lines, $upToIdx, $cvar, $tupleTables);
+		if ($rows !== null && count($rows) > 0) {
+			return array($cvar, $rows);
+		}
+	}
+	return null;
+}
+
+/**
+ * Trace `for typVar, tabVar in pairs(TBL...)` + inner `for _, rowVar in ipairs(tabVar)`
+ * for keyed nested spawn tables (e.g. Fennin.lua).
+ * Returns array($entries, $rowVar) or null.
+ */
+function resolve_keyed_spawn_loop($lines, $upToIdx, $npcVar, $keyedTables) {
+	if (!is_array($keyedTables) || count($keyedTables) === 0) {
+		return null;
+	}
+	$qNpc = preg_quote($npcVar, '/');
+	for ($j = $upToIdx - 1; $j >= 0; $j--) {
+		$ln = $lines[$j];
+		if (preg_match('/\bfor\s+' . $qNpc . '\s*,\s*([A-Za-z_][A-Za-z0-9_]*)\s+in\s+i?pairs\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)/i', $ln, $fm)) {
+			$tabVar = $fm[1];
+			$tblName = $fm[2];
+			if (!isset($keyedTables[$tblName])) {
+				continue;
+			}
+			// Find inner loop variable `for _, l in ipairs(tabVar)` between $j and $upToIdx
+			$rowVar = '';
+			$qTab = preg_quote($tabVar, '/');
+			for ($k = $j + 1; $k < $upToIdx; $k++) {
+				if (preg_match('/\bfor\s+[A-Za-z_][A-Za-z0-9_]*\s*,\s*([A-Za-z_][A-Za-z0-9_]*)\s+in\s+i?pairs\s*\(\s*' . $qTab . '\s*\)/i', $lines[$k], $im)) {
+					$rowVar = $im[1];
+					break;
+				}
+			}
+			if ($rowVar !== '') {
+				return array($keyedTables[$tblName], $rowVar);
+			}
+		}
+	}
+	return null;
+}
+
+/**
+ * Trace Grimling-style paired wave/spawn loops:
+ *   npc = WAVES[wave][i]
+ *   spawn = WAVES[wave][i+1]
+ *   eq.spawn2(npc, SPAWNS[spawn].grid, 0, SPAWNS[spawn].x, SPAWNS[spawn].y, SPAWNS[spawn].z, 0)
+ * Returns list of array('npc_id' => int, 'x' => float, 'y' => float, 'z' => float) or null.
+ */
+function resolve_paired_wave_named_spawns($lines, $upToIdx, $npcVar, $xExpr, $tupleTables, $indexedRecords) {
+	if (!is_array($tupleTables) || !is_array($indexedRecords) || count($indexedRecords) === 0) {
+		return null;
+	}
+	if (!preg_match('/^([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*([A-Za-z_][A-Za-z0-9_]*)\s*\]\.x$/i', trim((string)$xExpr), $xm)) {
+		return null;
+	}
+	$spawnsTbl = $xm[1];
+	$spawnIdxVar = $xm[2];
+	if (!isset($indexedRecords[$spawnsTbl])) {
+		return null;
+	}
+	$wavesTbl = null;
+	$qNpc = preg_quote($npcVar, '/');
+	$qSp = preg_quote($spawnIdxVar, '/');
+	$hasPairIdx = false;
+	for ($j = $upToIdx - 1; $j >= 0; $j--) {
+		$ln = $lines[$j];
+		if ($wavesTbl === null && preg_match('/(?:^|[^A-Za-z0-9_])(?:local\s+)?' . $qNpc . '\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\s*\[[^\]]+\]\s*\[[^\]]+\]/', $ln, $nm)) {
+			$wavesTbl = $nm[1];
+		}
+		if (preg_match('/(?:^|[^A-Za-z0-9_])(?:local\s+)?' . $qSp . '\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\s*\[[^\]]+\]\s*\[\s*[A-Za-z_][A-Za-z0-9_]*\s*\+\s*1\s*\]/', $ln)) {
+			$hasPairIdx = true;
+		}
+	}
+	if ($wavesTbl === null || !$hasPairIdx || !isset($tupleTables[$wavesTbl]['rows'])) {
+		return null;
+	}
+	$out = array();
+	foreach ($tupleTables[$wavesTbl]['rows'] as $row) {
+		$len = count($row);
+		for ($c = 1; $c + 1 <= $len; $c += 2) {
+			if (!isset($row[$c]) || !isset($row[$c + 1])) {
+				continue;
+			}
+			$nid = (int)$row[$c];
+			$sidx = (int)$row[$c + 1];
+			if ($nid >= 1000 && isset($indexedRecords[$spawnsTbl][$sidx])) {
+				$rec = $indexedRecords[$spawnsTbl][$sidx];
+				$out[] = array(
+					'npc_id' => $nid,
+					'x' => (float)$rec['x'],
+					'y' => (float)$rec['y'],
+					'z' => isset($rec['z']) ? (float)$rec['z'] : 0.0,
+				);
+			}
+		}
+	}
+	return count($out) > 0 ? $out : null;
+}
+
+/**
  * Scan a function body for control-flow ops (signal, timer, spawn, spawn_condition, depop_all).
  */
-function extract_control_ops_from_body($bodyText, $locals, $rel, $lineOffset, $flatArrays = array(), $tupleTables = array()) {
+function extract_control_ops_from_body($bodyText, $locals, $rel, $lineOffset, $flatArrays = array(), $tupleTables = array(), $extraTables = array()) {
+	$namedRecords = isset($extraTables['named']) ? $extraTables['named'] : array();
+	$indexedRecords = isset($extraTables['indexed']) ? $extraTables['indexed'] : array();
+	$keyedTables = isset($extraTables['keyed']) ? $extraTables['keyed'] : array();
 	$ops = array();
 	$bodyText = str_replace(array("\r\n", "\r"), "\n", $bodyText);
 	$lines = explode("\n", $bodyText);
@@ -192,35 +355,95 @@ function extract_control_ops_from_body($bodyText, $locals, $rel, $lineOffset, $f
 			}
 		}
 
-		// Direct spawn2/unique_spawn with resolvable NPC id (literal, const, ChooseRandom, array[math.random], or tuple-row var[col])
-		if (preg_match('/\b(?:eq\.|quest::)(spawn2|unique_spawn)\s*\(/i', $line)) {
-			if (preg_match('/\b(?:eq\.|quest::)(spawn2|unique_spawn)\s*\(\s*(?:eq\.)?ChooseRandom\s*\(\s*([^)]*)\s*\)\s*,/i', $line, $crm)) {
-				$callKind = strtolower($crm[1]);
-				$ids = resolve_choose_random_npc_ids($crm[2], $locals, $flatArrays);
-				if ($ids !== null) {
-					foreach ($ids as $spawnedId) {
-						$ops[] = array(
-							'op' => 'spawn',
-							'call_kind' => $callKind,
-							'to_npc_id' => (int)$spawnedId,
-							'x' => null, 'y' => null, 'z' => null, 'heading' => null,
-							'confidence' => 'choose_random',
-							'line_no' => $lineNo,
-							'script_file' => $rel,
-						);
+		// Direct spawn2/unique_spawn with resolvable NPC id (literal, const, ChooseRandom, array[math.random],
+		// tuple-row var[col], keyed nested tables, named-field coord records, or coord-only loops).
+		if (preg_match('/\b(?:eq\.|quest::)(spawn2|unique_spawn)\s*\(/i', $line, $spHdr, PREG_OFFSET_CAPTURE)) {
+			$callKind = strtolower($spHdr[1][0]);
+			$parenPos = $spHdr[0][1] + strlen($spHdr[0][0]) - 1;
+			$callArgs = array();
+			if (function_exists('lua_split_top_level_args')) {
+				// Extract balanced (...) starting at $parenPos
+				$depth = 0;
+				$endPos = null;
+				$lenLine = strlen($line);
+				for ($p = $parenPos; $p < $lenLine; $p++) {
+					$ch = $line[$p];
+					if ($ch === '(') {
+						$depth++;
+					} elseif ($ch === ')') {
+						$depth--;
+						if ($depth === 0) {
+							$endPos = $p;
+							break;
+						}
 					}
 				}
-			} elseif (preg_match('/\b(?:eq\.|quest::)(spawn2|unique_spawn)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*math\.random\s*\([^)]*\)\s*\]\s*,/i', $line, $mrm)) {
-				$callKind = strtolower($mrm[1]);
-				$arrName = $mrm[2];
+				if ($endPos !== null) {
+					$callArgs = lua_split_top_level_args(substr($line, $parenPos + 1, $endPos - $parenPos - 1));
+				}
+			}
+			$npcArg = isset($callArgs[0]) ? trim($callArgs[0]) : '';
+			$xExpr = isset($callArgs[3]) ? trim($callArgs[3]) : '';
+			$yExpr = isset($callArgs[4]) ? trim($callArgs[4]) : '';
+			$zExpr = isset($callArgs[5]) ? trim($callArgs[5]) : '';
+			$hExpr = isset($callArgs[6]) ? trim($callArgs[6]) : '';
+			$varAliases = resolve_body_var_row_aliases($lines, $i);
+
+			if (preg_match('/^(?:eq\.)?ChooseRandom\s*\(\s*([^)]*)\s*\)$/i', $npcArg, $crm)) {
+				$ids = resolve_choose_random_npc_ids($crm[1], $locals, $flatArrays);
+				if ($ids !== null) {
+					$coordLoop = resolve_coord_loop_for_expr($lines, $i, $xExpr, $tupleTables);
+					if ($coordLoop !== null) {
+						list($cvar, $crows) = $coordLoop;
+						foreach ($ids as $spawnedId) {
+							foreach ($crows as $crow) {
+								$x = resolve_spawn_coord_expr($xExpr, $cvar, $crow, $varAliases, '', $namedRecords);
+								$y = resolve_spawn_coord_expr($yExpr, $cvar, $crow, $varAliases, '', $namedRecords);
+								$z = resolve_spawn_coord_expr($zExpr, $cvar, $crow, $varAliases, '', $namedRecords);
+								$h = resolve_spawn_coord_expr($hExpr, $cvar, $crow, $varAliases, '', $namedRecords);
+								$ops[] = array(
+									'op' => 'spawn',
+									'call_kind' => $callKind,
+									'to_npc_id' => (int)$spawnedId,
+									'x' => $x, 'y' => $y, 'z' => $z, 'heading' => $h,
+									'confidence' => 'choose_random',
+									'line_no' => $lineNo,
+									'script_file' => $rel,
+								);
+							}
+						}
+					} else {
+						$x = resolve_spawn_coord_expr($xExpr, '', null, $varAliases, '', $namedRecords);
+						$y = resolve_spawn_coord_expr($yExpr, '', null, $varAliases, '', $namedRecords);
+						$z = resolve_spawn_coord_expr($zExpr, '', null, $varAliases, '', $namedRecords);
+						$h = resolve_spawn_coord_expr($hExpr, '', null, $varAliases, '', $namedRecords);
+						foreach ($ids as $spawnedId) {
+							$ops[] = array(
+								'op' => 'spawn',
+								'call_kind' => $callKind,
+								'to_npc_id' => (int)$spawnedId,
+								'x' => $x, 'y' => $y, 'z' => $z, 'heading' => $h,
+								'confidence' => 'choose_random',
+								'line_no' => $lineNo,
+								'script_file' => $rel,
+							);
+						}
+					}
+				}
+			} elseif (preg_match('/^([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*math\.random\s*\([^)]*\)\s*\]$/i', $npcArg, $mrm)) {
+				$arrName = $mrm[1];
 				if (isset($flatArrays[$arrName]) && count($flatArrays[$arrName]) > 0) {
+					$x = resolve_spawn_coord_expr($xExpr, '', null, $varAliases, '', $namedRecords);
+					$y = resolve_spawn_coord_expr($yExpr, '', null, $varAliases, '', $namedRecords);
+					$z = resolve_spawn_coord_expr($zExpr, '', null, $varAliases, '', $namedRecords);
+					$h = resolve_spawn_coord_expr($hExpr, '', null, $varAliases, '', $namedRecords);
 					foreach ($flatArrays[$arrName] as $spawnedId) {
 						if ((int)$spawnedId > 0) {
 							$ops[] = array(
 								'op' => 'spawn',
 								'call_kind' => $callKind,
 								'to_npc_id' => (int)$spawnedId,
-								'x' => null, 'y' => null, 'z' => null, 'heading' => null,
+								'x' => $x, 'y' => $y, 'z' => $z, 'heading' => $h,
 								'confidence' => 'table_field',
 								'line_no' => $lineNo,
 								'script_file' => $rel,
@@ -236,25 +459,26 @@ function extract_control_ops_from_body($bodyText, $locals, $rel, $lineOffset, $f
 						'script_file' => $rel,
 					);
 				}
-			} elseif (preg_match('/\b(?:eq\.|quest::)(spawn2|unique_spawn)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*(\d+)\s*\]\s*,\s*[^,]+\s*,\s*[^,]+\s*,\s*([^,]+)\s*,\s*([^,]+)\s*,\s*([^,)]+)(?:\s*,\s*([^,)]+))?/i', $line, $tm)) {
-				$callKind = strtolower($tm[1]);
-				$varName = $tm[2];
-				$colIdx = (int)$tm[3];
-				$xExpr = $tm[4];
-				$yExpr = $tm[5];
-				$zExpr = $tm[6];
-				$hExpr = isset($tm[7]) ? $tm[7] : '';
+			} elseif (preg_match('/^([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*(\d+)\s*\]$/', $npcArg, $tm)) {
+				$varName = $tm[1];
+				$colIdx = (int)$tm[2];
 				$rows = resolve_body_table_rows_for_var($lines, $i, $varName, $tupleTables);
 				if ($rows !== null && count($rows) > 0) {
-					foreach ($rows as $row) {
+					foreach ($rows as $ri => $row) {
 						if (!isset($row[$colIdx]) || !is_int($row[$colIdx]) || $row[$colIdx] < 1000) {
 							continue;
 						}
-						$x = resolve_spawn_coord_expr($xExpr, $varName, $row);
-						$y = resolve_spawn_coord_expr($yExpr, $varName, $row);
-						$z = resolve_spawn_coord_expr($zExpr, $varName, $row);
-						$h = resolve_spawn_coord_expr($hExpr, $varName, $row);
+						$x = resolve_spawn_coord_expr($xExpr, $varName, $row, $varAliases, '', $namedRecords);
+						$y = resolve_spawn_coord_expr($yExpr, $varName, $row, $varAliases, '', $namedRecords);
+						$z = resolve_spawn_coord_expr($zExpr, $varName, $row, $varAliases, '', $namedRecords);
+						$h = resolve_spawn_coord_expr($hExpr, $varName, $row, $varAliases, '', $namedRecords);
+						$confidence = 'table_field';
 						if ($x !== null && $y !== null && $x == 0.0 && $y == 0.0) {
+							// (0,0) sentinel: "spawn at the death location of the trigger NPC" when the
+							// function forwards its x/y parameters (e.g. Crazed.lua StartEvent: mobx = x).
+							if (preg_match('/\b' . preg_quote($xExpr, '/') . '\s*=\s*x\b/', $bodyText)) {
+								$confidence = 'death_location';
+							}
 							$x = null; $y = null; $z = null; $h = null;
 						}
 						$ops[] = array(
@@ -262,16 +486,17 @@ function extract_control_ops_from_body($bodyText, $locals, $rel, $lineOffset, $f
 							'call_kind' => $callKind,
 							'to_npc_id' => (int)$row[$colIdx],
 							'x' => $x, 'y' => $y, 'z' => $z, 'heading' => $h,
-							'confidence' => 'table_field',
+							'confidence' => $confidence,
+							'row_key' => $varName . '#' . $ri,
 							'line_no' => $lineNo,
 							'script_file' => $rel,
 						);
 					}
 				} elseif (isset($flatArrays[$varName][$colIdx - 1]) && (int)$flatArrays[$varName][$colIdx - 1] > 0) {
-					$x = resolve_spawn_coord_expr($xExpr, '', null);
-					$y = resolve_spawn_coord_expr($yExpr, '', null);
-					$z = resolve_spawn_coord_expr($zExpr, '', null);
-					$h = resolve_spawn_coord_expr($hExpr, '', null);
+					$x = resolve_spawn_coord_expr($xExpr, '', null, $varAliases, '', $namedRecords);
+					$y = resolve_spawn_coord_expr($yExpr, '', null, $varAliases, '', $namedRecords);
+					$z = resolve_spawn_coord_expr($zExpr, '', null, $varAliases, '', $namedRecords);
+					$h = resolve_spawn_coord_expr($hExpr, '', null, $varAliases, '', $namedRecords);
 					$ops[] = array(
 						'op' => 'spawn',
 						'call_kind' => $callKind,
@@ -290,40 +515,104 @@ function extract_control_ops_from_body($bodyText, $locals, $rel, $lineOffset, $f
 						'script_file' => $rel,
 					);
 				}
-			} elseif (preg_match('/\b(?:eq\.|quest::)(spawn2|unique_spawn)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*,/i', $line, $sm)) {
-				$callKind = strtolower($sm[1]);
-				$spawnedId = resolve_lua_int_token($sm[2], $locals);
+			} elseif (preg_match('/^([A-Za-z_][A-Za-z0-9_]*|\d+)$/', $npcArg)) {
+				$spawnedId = resolve_lua_int_token($npcArg, $locals);
 				if ($spawnedId !== null && $spawnedId > 0) {
-					$x = null; $y = null; $z = null; $heading = null;
-					$confidence = 'local_const';
-					if (ctype_digit($sm[2])) {
-						$confidence = 'literal';
+					$confidence = ctype_digit($npcArg) ? 'literal' : 'local_const';
+					$coordLoop = resolve_coord_loop_for_expr($lines, $i, $xExpr, $tupleTables);
+					if ($coordLoop !== null) {
+						list($cvar, $crows) = $coordLoop;
+						foreach ($crows as $crow) {
+							$x = resolve_spawn_coord_expr($xExpr, $cvar, $crow, $varAliases, '', $namedRecords);
+							$y = resolve_spawn_coord_expr($yExpr, $cvar, $crow, $varAliases, '', $namedRecords);
+							$z = resolve_spawn_coord_expr($zExpr, $cvar, $crow, $varAliases, '', $namedRecords);
+							$h = resolve_spawn_coord_expr($hExpr, $cvar, $crow, $varAliases, '', $namedRecords);
+							$ops[] = array(
+								'op' => 'spawn',
+								'call_kind' => $callKind,
+								'to_npc_id' => (int)$spawnedId,
+								'x' => $x, 'y' => $y, 'z' => $z, 'heading' => $h,
+								'confidence' => $confidence,
+								'line_no' => $lineNo,
+								'script_file' => $rel,
+							);
+						}
+					} else {
+						$x = resolve_spawn_coord_expr($xExpr, '', null, $varAliases, '', $namedRecords);
+						$y = resolve_spawn_coord_expr($yExpr, '', null, $varAliases, '', $namedRecords);
+						$z = resolve_spawn_coord_expr($zExpr, '', null, $varAliases, '', $namedRecords);
+						$h = resolve_spawn_coord_expr($hExpr, '', null, $varAliases, '', $namedRecords);
+						$ops[] = array(
+							'op' => 'spawn',
+							'call_kind' => $callKind,
+							'to_npc_id' => (int)$spawnedId,
+							'x' => $x, 'y' => $y, 'z' => $z, 'heading' => $h,
+							'confidence' => $confidence,
+							'line_no' => $lineNo,
+							'script_file' => $rel,
+						);
 					}
-					if (preg_match(
-						'/\b(?:eq\.|quest::)(?:spawn2|unique_spawn)\s*\(\s*(?:[A-Za-z_][A-Za-z0-9_]*|\d+)\s*,\s*[^,]+\s*,\s*[^,]+\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)(?:\s*,\s*(-?\d+(?:\.\d+)?))?/i',
-						$line,
-						$cm
-					)) {
-						$x = (float)$cm[1];
-						$y = (float)$cm[2];
-						$z = (float)$cm[3];
-						$heading = isset($cm[4]) && $cm[4] !== '' ? (float)$cm[4] : 0.0;
+				} elseif (isset($varAliases['table_col'][$npcArg])
+					&& isset($tupleTables[$varAliases['table_col'][$npcArg]['table']]['rows'])) {
+					// e.g. Xegony.lua: local namedType = WAVES[roll][1]; local x = WAVES[roll][3]; ...
+					$tblName = $varAliases['table_col'][$npcArg]['table'];
+					$colIdx = (int)$varAliases['table_col'][$npcArg]['col'];
+					foreach ($tupleTables[$tblName]['rows'] as $row) {
+						if (!isset($row[$colIdx]) || !is_int($row[$colIdx]) || $row[$colIdx] < 1000) {
+							continue;
+						}
+						$x = resolve_spawn_coord_expr($xExpr, '', $row, $varAliases, $tblName, $namedRecords);
+						$y = resolve_spawn_coord_expr($yExpr, '', $row, $varAliases, $tblName, $namedRecords);
+						$z = resolve_spawn_coord_expr($zExpr, '', $row, $varAliases, $tblName, $namedRecords);
+						$h = resolve_spawn_coord_expr($hExpr, '', $row, $varAliases, $tblName, $namedRecords);
+						$ops[] = array(
+							'op' => 'spawn',
+							'call_kind' => $callKind,
+							'to_npc_id' => (int)$row[$colIdx],
+							'x' => $x, 'y' => $y, 'z' => $z, 'heading' => $h,
+							'confidence' => 'table_field',
+							'line_no' => $lineNo,
+							'script_file' => $rel,
+						);
 					}
-					$ops[] = array(
-						'op' => 'spawn',
-						'call_kind' => $callKind,
-						'to_npc_id' => (int)$spawnedId,
-						'x' => $x, 'y' => $y, 'z' => $z, 'heading' => $heading,
-						'confidence' => $confidence,
-						'line_no' => $lineNo,
-						'script_file' => $rel,
-					);
-				} elseif (preg_match('/\b(?:eq\.|quest::)(?:spawn2|unique_spawn)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*,/i', $line, $um)) {
+				} elseif (($keyedLoop = resolve_keyed_spawn_loop($lines, $i, $npcArg, $keyedTables)) !== null) {
+					// e.g. Fennin.lua: for typ, tab in pairs(SPAWNS[phase]) do for _, l in ipairs(tab) do eq.spawn2(typ, 0, 0, l[2], l[1], l[3], ...)
+					list($kEntries, $kRowVar) = $keyedLoop;
+					foreach ($kEntries as $ke) {
+						$row = $ke['row'];
+						$x = resolve_spawn_coord_expr($xExpr, $kRowVar, $row, $varAliases, '', $namedRecords);
+						$y = resolve_spawn_coord_expr($yExpr, $kRowVar, $row, $varAliases, '', $namedRecords);
+						$z = resolve_spawn_coord_expr($zExpr, $kRowVar, $row, $varAliases, '', $namedRecords);
+						$h = resolve_spawn_coord_expr($hExpr, $kRowVar, $row, $varAliases, '', $namedRecords);
+						$ops[] = array(
+							'op' => 'spawn',
+							'call_kind' => $callKind,
+							'to_npc_id' => (int)$ke['npc_id'],
+							'x' => $x, 'y' => $y, 'z' => $z, 'heading' => $h,
+							'confidence' => 'table_field',
+							'line_no' => $lineNo,
+							'script_file' => $rel,
+						);
+					}
+				} elseif (($pairedSpawns = resolve_paired_wave_named_spawns($lines, $i, $npcArg, $xExpr, $tupleTables, $indexedRecords)) !== null) {
+					// e.g. Grimling Necin/Vadrel/Husman: npc = WAVES[wave][i]; spawn = WAVES[wave][i+1]; eq.spawn2(npc, ..., SPAWNS[spawn].x, ...)
+					foreach ($pairedSpawns as $ps) {
+						$ops[] = array(
+							'op' => 'spawn',
+							'call_kind' => $callKind,
+							'to_npc_id' => (int)$ps['npc_id'],
+							'x' => $ps['x'], 'y' => $ps['y'], 'z' => $ps['z'], 'heading' => 0.0,
+							'confidence' => 'table_field',
+							'line_no' => $lineNo,
+							'script_file' => $rel,
+						);
+					}
+				} else {
 					// Variable NPC (e.g. spawnType) — mark for table harvest
 					$ops[] = array(
 						'op' => 'spawn_dynamic',
-						'call_kind' => 'spawn2',
-						'var' => $um[1],
+						'call_kind' => $callKind,
+						'var' => $npcArg,
 						'line_no' => $lineNo,
 						'script_file' => $rel,
 					);
@@ -511,6 +800,11 @@ function harvest_rooted_spawn_map($text, $locals) {
 }
 
 function encounter_edge_key($edge) {
+	$coordPart = '';
+	if (($edge['edge_kind'] === 'spawn2' || $edge['edge_kind'] === 'unique_spawn')
+		&& isset($edge['x']) && $edge['x'] !== null && isset($edge['y']) && $edge['y'] !== null) {
+		$coordPart = round((float)$edge['x'], 1) . ',' . round((float)$edge['y'], 1);
+	}
 	return implode('|', array(
 		(string)$edge['from_npc_id'],
 		(string)$edge['to_npc_id'],
@@ -519,6 +813,8 @@ function encounter_edge_key($edge) {
 		$edge['trigger_detail'],
 		(string)$edge['line_no'],
 		isset($edge['confidence']) ? $edge['confidence'] : '',
+		$coordPart,
+		isset($edge['row_key']) ? (string)$edge['row_key'] : '',
 	));
 }
 
@@ -531,6 +827,17 @@ function extract_encounter_graph($text, $rel, &$hints = null) {
 	$locals = extract_lua_local_int_consts($masked);
 	$flatArrays = extract_lua_local_int_arrays($masked, $locals);
 	$tupleTables = extract_lua_tuple_tables($masked, $locals);
+	$namedCoordInfo = function_exists('extract_lua_named_coord_records')
+		? extract_lua_named_coord_records($masked)
+		: array('single' => array(), 'indexed' => array());
+	$keyedSpawnTables = function_exists('extract_lua_keyed_spawn_tables')
+		? extract_lua_keyed_spawn_tables($masked, $locals)
+		: array();
+	$extraTables = array(
+		'named' => $namedCoordInfo['single'],
+		'indexed' => $namedCoordInfo['indexed'],
+		'keyed' => $keyedSpawnTables,
+	);
 	$bindings = extract_npc_event_bindings($masked);
 	$encKey = encounter_key_from_rel_and_bindings($rel, $bindings);
 	if ($encKey === null) {
@@ -618,7 +925,7 @@ function extract_encounter_graph($text, $rel, &$hints = null) {
 
 	$edges = array();
 	$edgeSeen = array();
-	$maxEdges = 200;
+	$maxEdges = 400;
 	$maxDepth = 6;
 
 	$addEdge = function ($edge) use (&$edges, &$edgeSeen, $maxEdges, $rel) {
@@ -723,7 +1030,7 @@ function extract_encounter_graph($text, $rel, &$hints = null) {
 				}
 			}
 			// For signal handlers with specific signal number, still process whole body
-			$ops = extract_control_ops_from_body($body, $locals, $rel, $entry['line_offset'], $flatArrays, $tupleTables);
+			$ops = extract_control_ops_from_body($body, $locals, $rel, $entry['line_offset'], $flatArrays, $tupleTables, $extraTables);
 
 			foreach ($ops as $op) {
 				$tk = $item['trigger_kind'];
@@ -805,6 +1112,7 @@ function extract_encounter_graph($text, $rel, &$hints = null) {
 						'call_kind' => $op['call_kind'],
 						'x' => $x, 'y' => $y, 'z' => $z, 'heading' => $h,
 						'confidence' => $op['confidence'],
+						'row_key' => isset($op['row_key']) ? $op['row_key'] : '',
 						'line_no' => $op['line_no'],
 						'script_file' => $rel,
 					));
@@ -886,7 +1194,7 @@ function extract_encounter_graph($text, $rel, &$hints = null) {
 										}
 									}
 								}
-								$helperOps = extract_control_ops_from_body($bodyInfo[0], $bound, $rel, lua_offset_to_line($masked, $bodyInfo[1]) - 1, $flatArrays, $tupleTables);
+								$helperOps = extract_control_ops_from_body($bodyInfo[0], $bound, $rel, lua_offset_to_line($masked, $bodyInfo[1]) - 1, $flatArrays, $tupleTables, $extraTables);
 								$hasDynamic = false;
 								foreach ($helperOps as $hop) {
 									if ($hop['op'] === 'spawn') {
@@ -905,11 +1213,12 @@ function extract_encounter_graph($text, $rel, &$hints = null) {
 											'call_kind' => $hop['call_kind'],
 											'x' => $hop['x'], 'y' => $hop['y'], 'z' => $hop['z'], 'heading' => $hop['heading'],
 											'confidence' => $hop['confidence'],
+											'row_key' => isset($hop['row_key']) ? $hop['row_key'] : '',
 											'line_no' => $op['line_no'],
 											'script_file' => $rel,
 										));
 										if (!isset($members[$toId])) {
-											if ($hop['confidence'] === 'table_field' || $hop['confidence'] === 'choose_random') {
+											if ($hop['confidence'] === 'table_field' || $hop['confidence'] === 'choose_random' || $hop['confidence'] === 'death_location') {
 												$members[$toId] = 'wave_type';
 											} else {
 												$members[$toId] = ($tk === 'signal') ? 'rooted' : 'member';
@@ -987,6 +1296,8 @@ function extract_encounter_graph($text, $rel, &$hints = null) {
 			}
 		}
 	}
+
+	// Null-coordinate spawn edges are kept as distinct rows (e.g. Crazed.lua (0,0) death_location sentinels).
 
 	$memberList = array();
 	foreach ($members as $npcId => $role) {
