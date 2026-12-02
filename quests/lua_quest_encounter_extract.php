@@ -83,9 +83,61 @@ function build_event_callback_index($text, $bindings) {
 }
 
 /**
+ * Trace a loop/row variable (e.g. t, t2, boss) backwards in a function body
+ * to its backing tuple-row table (supports 2D loops, 3D nested loops, and var = TABLE[...]).
+ */
+function resolve_body_table_rows_for_var($lines, $upToIdx, $varName, $tupleTables, $depth = 0) {
+	if ($depth > 3 || !is_array($tupleTables) || count($tupleTables) === 0) {
+		return null;
+	}
+	$qVar = preg_quote($varName, '/');
+	for ($j = $upToIdx - 1; $j >= 0; $j--) {
+		$ln = $lines[$j];
+		if (preg_match('/\bfor\s+[A-Za-z_][A-Za-z0-9_]*\s*,\s*' . $qVar . '\s+in\s+i?pairs\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)/i', $ln, $fm)) {
+			$src = $fm[1];
+			if (isset($tupleTables[$src]['rows'])) {
+				return $tupleTables[$src]['rows'];
+			}
+			$nested = resolve_body_table_rows_for_var($lines, $j, $src, $tupleTables, $depth + 1);
+			if ($nested !== null) {
+				return $nested;
+			}
+		}
+		if (preg_match('/(?:^|[^A-Za-z0-9_])' . $qVar . '\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\s*\[/', $ln, $am)) {
+			$src = $am[1];
+			if (isset($tupleTables[$src]['rows'])) {
+				return $tupleTables[$src]['rows'];
+			}
+		}
+	}
+	return null;
+}
+
+/**
+ * Resolve a spawn2 coordinate expression (literal number or var[col] from a tuple row).
+ */
+function resolve_spawn_coord_expr($expr, $varName, $row) {
+	$expr = trim((string)$expr);
+	if ($expr === '') {
+		return null;
+	}
+	if (preg_match('/^-?\d+(?:\.\d+)?$/', $expr)) {
+		return (float)$expr;
+	}
+	if ($varName !== '' && is_array($row)
+		&& preg_match('/^' . preg_quote($varName, '/') . '\s*\[\s*(\d+)\s*\]$/', $expr, $cm)) {
+		$c = (int)$cm[1];
+		if (isset($row[$c]) && (is_int($row[$c]) || is_float($row[$c]))) {
+			return (float)$row[$c];
+		}
+	}
+	return null;
+}
+
+/**
  * Scan a function body for control-flow ops (signal, timer, spawn, spawn_condition, depop_all).
  */
-function extract_control_ops_from_body($bodyText, $locals, $rel, $lineOffset) {
+function extract_control_ops_from_body($bodyText, $locals, $rel, $lineOffset, $flatArrays = array(), $tupleTables = array()) {
 	$ops = array();
 	$bodyText = str_replace(array("\r\n", "\r"), "\n", $bodyText);
 	$lines = explode("\n", $bodyText);
@@ -140,11 +192,11 @@ function extract_control_ops_from_body($bodyText, $locals, $rel, $lineOffset) {
 			}
 		}
 
-		// Direct spawn2/unique_spawn with resolvable NPC id
+		// Direct spawn2/unique_spawn with resolvable NPC id (literal, const, ChooseRandom, array[math.random], or tuple-row var[col])
 		if (preg_match('/\b(?:eq\.|quest::)(spawn2|unique_spawn)\s*\(/i', $line)) {
 			if (preg_match('/\b(?:eq\.|quest::)(spawn2|unique_spawn)\s*\(\s*(?:eq\.)?ChooseRandom\s*\(\s*([^)]*)\s*\)\s*,/i', $line, $crm)) {
 				$callKind = strtolower($crm[1]);
-				$ids = resolve_choose_random_npc_ids($crm[2], $locals);
+				$ids = resolve_choose_random_npc_ids($crm[2], $locals, $flatArrays);
 				if ($ids !== null) {
 					foreach ($ids as $spawnedId) {
 						$ops[] = array(
@@ -157,6 +209,86 @@ function extract_control_ops_from_body($bodyText, $locals, $rel, $lineOffset) {
 							'script_file' => $rel,
 						);
 					}
+				}
+			} elseif (preg_match('/\b(?:eq\.|quest::)(spawn2|unique_spawn)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*math\.random\s*\([^)]*\)\s*\]\s*,/i', $line, $mrm)) {
+				$callKind = strtolower($mrm[1]);
+				$arrName = $mrm[2];
+				if (isset($flatArrays[$arrName]) && count($flatArrays[$arrName]) > 0) {
+					foreach ($flatArrays[$arrName] as $spawnedId) {
+						if ((int)$spawnedId > 0) {
+							$ops[] = array(
+								'op' => 'spawn',
+								'call_kind' => $callKind,
+								'to_npc_id' => (int)$spawnedId,
+								'x' => null, 'y' => null, 'z' => null, 'heading' => null,
+								'confidence' => 'table_field',
+								'line_no' => $lineNo,
+								'script_file' => $rel,
+							);
+						}
+					}
+				} else {
+					$ops[] = array(
+						'op' => 'spawn_dynamic',
+						'call_kind' => $callKind,
+						'var' => $arrName,
+						'line_no' => $lineNo,
+						'script_file' => $rel,
+					);
+				}
+			} elseif (preg_match('/\b(?:eq\.|quest::)(spawn2|unique_spawn)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*(\d+)\s*\]\s*,\s*[^,]+\s*,\s*[^,]+\s*,\s*([^,]+)\s*,\s*([^,]+)\s*,\s*([^,)]+)(?:\s*,\s*([^,)]+))?/i', $line, $tm)) {
+				$callKind = strtolower($tm[1]);
+				$varName = $tm[2];
+				$colIdx = (int)$tm[3];
+				$xExpr = $tm[4];
+				$yExpr = $tm[5];
+				$zExpr = $tm[6];
+				$hExpr = isset($tm[7]) ? $tm[7] : '';
+				$rows = resolve_body_table_rows_for_var($lines, $i, $varName, $tupleTables);
+				if ($rows !== null && count($rows) > 0) {
+					foreach ($rows as $row) {
+						if (!isset($row[$colIdx]) || !is_int($row[$colIdx]) || $row[$colIdx] < 1000) {
+							continue;
+						}
+						$x = resolve_spawn_coord_expr($xExpr, $varName, $row);
+						$y = resolve_spawn_coord_expr($yExpr, $varName, $row);
+						$z = resolve_spawn_coord_expr($zExpr, $varName, $row);
+						$h = resolve_spawn_coord_expr($hExpr, $varName, $row);
+						if ($x !== null && $y !== null && $x == 0.0 && $y == 0.0) {
+							$x = null; $y = null; $z = null; $h = null;
+						}
+						$ops[] = array(
+							'op' => 'spawn',
+							'call_kind' => $callKind,
+							'to_npc_id' => (int)$row[$colIdx],
+							'x' => $x, 'y' => $y, 'z' => $z, 'heading' => $h,
+							'confidence' => 'table_field',
+							'line_no' => $lineNo,
+							'script_file' => $rel,
+						);
+					}
+				} elseif (isset($flatArrays[$varName][$colIdx - 1]) && (int)$flatArrays[$varName][$colIdx - 1] > 0) {
+					$x = resolve_spawn_coord_expr($xExpr, '', null);
+					$y = resolve_spawn_coord_expr($yExpr, '', null);
+					$z = resolve_spawn_coord_expr($zExpr, '', null);
+					$h = resolve_spawn_coord_expr($hExpr, '', null);
+					$ops[] = array(
+						'op' => 'spawn',
+						'call_kind' => $callKind,
+						'to_npc_id' => (int)$flatArrays[$varName][$colIdx - 1],
+						'x' => $x, 'y' => $y, 'z' => $z, 'heading' => $h,
+						'confidence' => 'table_field',
+						'line_no' => $lineNo,
+						'script_file' => $rel,
+					);
+				} else {
+					$ops[] = array(
+						'op' => 'spawn_dynamic',
+						'call_kind' => $callKind,
+						'var' => $varName,
+						'line_no' => $lineNo,
+						'script_file' => $rel,
+					);
 				}
 			} elseif (preg_match('/\b(?:eq\.|quest::)(spawn2|unique_spawn)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*,/i', $line, $sm)) {
 				$callKind = strtolower($sm[1]);
@@ -397,6 +529,8 @@ function extract_encounter_graph($text, $rel, &$hints = null) {
 	$text = str_replace(array("\r\n", "\r"), "\n", $text);
 	$masked = lua_mask_comments($text);
 	$locals = extract_lua_local_int_consts($masked);
+	$flatArrays = extract_lua_local_int_arrays($masked, $locals);
+	$tupleTables = extract_lua_tuple_tables($masked, $locals);
 	$bindings = extract_npc_event_bindings($masked);
 	$encKey = encounter_key_from_rel_and_bindings($rel, $bindings);
 	if ($encKey === null) {
@@ -440,7 +574,7 @@ function extract_encounter_graph($text, $rel, &$hints = null) {
 			$role = 'rooted';
 		} elseif ($hasTrade) {
 			$role = 'rooted';
-		} elseif ($onlySpawnCombat || (isset($evs['spawn']) && isset($evs['timer']) && !$hasTrade && !$hasWp)) {
+		} elseif ($onlySpawnCombat || (isset($evs['spawn']) && isset($evs['timer']) && !$hasTrade && !$hasWp && !isset($evs['say']) && !$hasDeath)) {
 			$role = 'wave_type';
 		}
 		$members[$npcId] = $role;
@@ -589,7 +723,7 @@ function extract_encounter_graph($text, $rel, &$hints = null) {
 				}
 			}
 			// For signal handlers with specific signal number, still process whole body
-			$ops = extract_control_ops_from_body($body, $locals, $rel, $entry['line_offset']);
+			$ops = extract_control_ops_from_body($body, $locals, $rel, $entry['line_offset'], $flatArrays, $tupleTables);
 
 			foreach ($ops as $op) {
 				$tk = $item['trigger_kind'];
@@ -675,7 +809,11 @@ function extract_encounter_graph($text, $rel, &$hints = null) {
 						'script_file' => $rel,
 					));
 					if (!isset($members[$toId])) {
-						$members[$toId] = ($tk === 'signal') ? 'rooted' : 'member';
+						if ($op['confidence'] === 'table_field' || $op['confidence'] === 'choose_random') {
+							$members[$toId] = 'wave_type';
+						} else {
+							$members[$toId] = ($tk === 'signal') ? 'rooted' : 'member';
+						}
 					}
 					if ($depth < $maxDepth && isset($eventsByNpc[$toId])) {
 						foreach (array('spawn', 'timer', 'death', 'trade', 'signal') as $nev) {
@@ -722,7 +860,7 @@ function extract_encounter_graph($text, $rel, &$hints = null) {
 					if ($op['op'] === 'helper_call') {
 						$fname = $op['name'];
 						$argStr = isset($op['args']) ? $op['args'] : '';
-						$hk = $fname . '|' . $argStr . '|' . $depth;
+						$hk = $npcId . '|' . $fname . '|' . $argStr . '|' . $depth;
 						if (isset($helperExpanded[$hk]) || $depth > 3) {
 							continue;
 						}
@@ -748,7 +886,7 @@ function extract_encounter_graph($text, $rel, &$hints = null) {
 										}
 									}
 								}
-								$helperOps = extract_control_ops_from_body($bodyInfo[0], $bound, $rel, lua_offset_to_line($masked, $bodyInfo[1]) - 1);
+								$helperOps = extract_control_ops_from_body($bodyInfo[0], $bound, $rel, lua_offset_to_line($masked, $bodyInfo[1]) - 1, $flatArrays, $tupleTables);
 								$hasDynamic = false;
 								foreach ($helperOps as $hop) {
 									if ($hop['op'] === 'spawn') {
@@ -757,9 +895,10 @@ function extract_encounter_graph($text, $rel, &$hints = null) {
 										if ($tk !== 'death' && $tk !== 'death_complete' && $governorId !== null) {
 											$fromForSpawn = $governorId;
 										}
+										$toId = (int)$hop['to_npc_id'];
 										$addEdge(array(
 											'from_npc_id' => $fromForSpawn,
-											'to_npc_id' => (int)$hop['to_npc_id'],
+											'to_npc_id' => $toId,
 											'edge_kind' => $hop['call_kind'],
 											'trigger_kind' => $tk,
 											'trigger_detail' => $td,
@@ -769,6 +908,13 @@ function extract_encounter_graph($text, $rel, &$hints = null) {
 											'line_no' => $op['line_no'],
 											'script_file' => $rel,
 										));
+										if (!isset($members[$toId])) {
+											if ($hop['confidence'] === 'table_field' || $hop['confidence'] === 'choose_random') {
+												$members[$toId] = 'wave_type';
+											} else {
+												$members[$toId] = ($tk === 'signal') ? 'rooted' : 'member';
+											}
+										}
 									} elseif ($hop['op'] === 'spawn_dynamic') {
 										$hasDynamic = true;
 									}

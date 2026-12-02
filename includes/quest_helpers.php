@@ -777,9 +777,10 @@ function quest_synthesize_encounter_walkthrough($db, $encounterId) {
 		$tradeNpcIds[] = $nid;
 	}
 	$trades = quest_encounter_member_trades($db, $zone, $tradeNpcIds);
+	$encScriptFile = isset($enc['script_file']) ? (string)$enc['script_file'] : '';
 	if (count($trades) === 0) {
 		// Mechanic-only (death chains, timer adds) — no fort-raid turn-ins.
-		return quest_synthesize_mechanic_walkthrough($db, $encounterId, $zone, $allMembers, $root_url);
+		return quest_synthesize_mechanic_walkthrough($db, $encounterId, $zone, $allMembers, $root_url, $encScriptFile);
 	}
 
 	$winTrades = array();
@@ -811,7 +812,7 @@ function quest_synthesize_encounter_walkthrough($db, $encounterId) {
 
 	// If town had only chain rewards and rooted win exists, keep start as town chain only
 	if (count($startTrades) === 0 && count($winTrades) === 0) {
-		return quest_synthesize_mechanic_walkthrough($db, $encounterId, $zone, $allMembers, $root_url);
+		return quest_synthesize_mechanic_walkthrough($db, $encounterId, $zone, $allMembers, $root_url, $encScriptFile);
 	}
 
 	$startTrades = quest_order_trade_chain($startTrades);
@@ -974,7 +975,31 @@ function quest_encounter_npc_has_win_trade($winTrades, $npcId) {
  * Mechanic-only walkthrough: death→spawn chains + timer-add edges among encounter members.
  * Does not invent signal/HP/wave narratives.
  */
-function quest_synthesize_mechanic_walkthrough($db, $encounterId, $zone, $allMembers, $rootUrl = null) {
+/**
+ * Format a list of NPC IDs for encounter walkthroughs: inline up to $maxInline,
+ * otherwise a compact count + expandable details list.
+ */
+function quest_format_npc_group_html($npcIds, $rootUrl, $maxInline = 4) {
+	$ids = array_values(array_unique(array_map('intval', $npcIds)));
+	$links = array();
+	foreach ($ids as $id) {
+		if ($id > 0) {
+			$links[] = quest_npc_link_html($id, $rootUrl);
+		}
+	}
+	$n = count($links);
+	if ($n === 0) {
+		return '';
+	}
+	if ($n <= $maxInline) {
+		return implode(', ', $links);
+	}
+	$preview = implode(', ', array_slice($links, 0, 3));
+	return '<details class="quest-inline-group"><summary><strong>' . $n . ' NPCs</strong> (' . $preview . ', …)</summary>'
+		. implode(', ', $links) . '</details>';
+}
+
+function quest_synthesize_mechanic_walkthrough($db, $encounterId, $zone, $allMembers, $rootUrl = null, $scriptFile = '') {
 	global $tbquestscriptedge, $tbquestdeathspawn, $root_url, $tbquestspawn;
 
 	if ($rootUrl === null) {
@@ -1042,8 +1067,9 @@ function quest_synthesize_mechanic_walkthrough($db, $encounterId, $zone, $allMem
 		&& quest_death_spawn_table_ready($db) && !empty($tbquestdeathspawn)) {
 		$idList = implode(',', $memberIds);
 		$zq = ($zone !== '') ? " AND zone_short='" . addslashes($zone) . "'" : '';
+		$sfq = ($scriptFile !== '') ? " AND script_file='" . addslashes($scriptFile) . "'" : '';
 		$dres = mysqli_query($db, "SELECT source_npc_id, spawned_npc_id FROM $tbquestdeathspawn
-			WHERE (source_npc_id IN ($idList) OR spawned_npc_id IN ($idList)) $zq
+			WHERE (source_npc_id IN ($idList) OR spawned_npc_id IN ($idList)) $zq $sfq
 			ORDER BY source_npc_id, spawned_npc_id");
 		while ($dres && ($dr = mysqli_fetch_assoc($dres))) {
 			$frm = (int)$dr['source_npc_id'];
@@ -1102,20 +1128,74 @@ function quest_synthesize_mechanic_walkthrough($db, $encounterId, $zone, $allMem
 		}
 		$steps[] = 'Progression: ' . implode(' → ', $links) . ' (on death)';
 	}
-	// Remaining one-hop deaths not in a chain
+	// Remaining non-chain deaths: group by shared target set (N:1 and 1:N) in topological order.
+	$remainingByTargetKey = array(); // targetKey => array('froms' => [...], 'tos' => [...])
 	foreach ($deathEdges as $frm => $tos) {
-		if (isset($seenChainNpc[$frm]) && count($tos) === 1 && isset($seenChainNpc[$tos[0]])) {
-			continue;
-		}
+		$remTos = array();
 		foreach ($tos as $to) {
 			if (isset($seenChainNpc[$frm]) && isset($seenChainNpc[$to])) {
 				continue;
 			}
-			$steps[] = 'On death, ' . quest_npc_link_html($frm, $rootUrl)
-				. ' spawns ' . quest_npc_link_html($to, $rootUrl);
-			$seenChainNpc[$frm] = true;
-			$seenChainNpc[$to] = true;
+			$remTos[] = (int)$to;
 		}
+		if (count($remTos) === 0) {
+			continue;
+		}
+		$sortedTos = $remTos;
+		sort($sortedTos, SORT_NUMERIC);
+		$tKey = implode(',', $sortedTos);
+		if (!isset($remainingByTargetKey[$tKey])) {
+			$remainingByTargetKey[$tKey] = array('froms' => array(), 'tos' => $remTos);
+		}
+		$remainingByTargetKey[$tKey]['froms'][] = (int)$frm;
+	}
+	$groups = array_values($remainingByTargetKey);
+	$orderedGroups = array();
+	$emitted = array();
+	while (count($orderedGroups) < count($groups)) {
+		$producedByUnemitted = array();
+		foreach ($groups as $gi => $g) {
+			if (isset($emitted[$gi])) {
+				continue;
+			}
+			foreach ($g['tos'] as $tid) {
+				$producedByUnemitted[$tid] = true;
+			}
+		}
+		$picked = false;
+		foreach ($groups as $gi => $g) {
+			if (isset($emitted[$gi])) {
+				continue;
+			}
+			$blocked = false;
+			foreach ($g['froms'] as $fid) {
+				if (isset($producedByUnemitted[$fid])) {
+					$blocked = true;
+					break;
+				}
+			}
+			if (!$blocked) {
+				$emitted[$gi] = true;
+				$orderedGroups[] = $g;
+				$picked = true;
+				break;
+			}
+		}
+		if (!$picked) {
+			foreach ($groups as $gi => $g) {
+				if (!isset($emitted[$gi])) {
+					$emitted[$gi] = true;
+					$orderedGroups[] = $g;
+					break;
+				}
+			}
+		}
+	}
+	foreach ($orderedGroups as $g) {
+		$fromHtml = quest_format_npc_group_html($g['froms'], $rootUrl, 4);
+		$toHtml = quest_format_npc_group_html($g['tos'], $rootUrl, 4);
+		$verb = (count($g['froms']) > 1) ? ' spawn ' : ' spawns ';
+		$steps[] = 'On death, ' . $fromHtml . $verb . $toHtml;
 	}
 
 	// Timer spawn adds (not table_field wave candidates — concrete timer spawns).

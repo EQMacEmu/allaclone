@@ -617,6 +617,69 @@ foreach ($slimeInline['script_edges'] as $e) {
 }
 assert_true($slimeDeathSpawns >= 3, 'inline death-chain encounter has death→spawn script_edges');
 
+// HoHA Villagers-shaped 2D tuple tables + t[1] registration + StartEvent/EventSuccess
+$hohV = parse_lua_file($fixtures . '/encounter_hoha_villagers.lua', 'hohonora/encounters/Villagers.lua');
+$hohVRoles = array();
+foreach ($hohV['encounter_members'] as $m) {
+	$hohVRoles[(int)$m['npc_id']] = $m['role'];
+}
+assert_true(!isset($hohVRoles[930]) && !isset($hohVRoles[1968]), 'Villagers coords 930/1968 never parsed as NPC IDs');
+assert_true(isset($hohVRoles[211106]) && $hohVRoles[211106] === 'member', 'Rhaliq2 say+spawn+timer stays member (not wave_type)');
+assert_true(isset($hohVRoles[211093]) && isset($hohVRoles[211090]), 'Villagers table NPCs added to encounter members');
+assert_true(isset($hohVRoles[211105]) && isset($hohVRoles[211104]) && isset($hohVRoles[211103]), 'Attackers t[1] expanded to all attacker IDs');
+$hohVCustSpawns = array();
+$hohVAttackerToRhaliq = array();
+foreach ($hohV['script_edges'] as $e) {
+	if ($e['trigger_kind'] === 'death' && $e['edge_kind'] === 'spawn2') {
+		if ((int)$e['from_npc_id'] === 211078) {
+			$hohVCustSpawns[(int)$e['to_npc_id']] = $e;
+		}
+		if ((int)$e['to_npc_id'] === 211106) {
+			$hohVAttackerToRhaliq[(int)$e['from_npc_id']] = true;
+		}
+	}
+}
+assert_true(count($hohVCustSpawns) === 5, 'Custodian death spawns 2 villagers + 3 attackers via StartEvent');
+assert_true(isset($hohVCustSpawns[211105]) && (float)$hohVCustSpawns[211105]['x'] === 930.0 && (float)$hohVCustSpawns[211105]['y'] === 1968.0, 'Attacker table x/y coords preserved');
+assert_true(count($hohVAttackerToRhaliq) === 3, 'All 3 attackers expand EventSuccess -> Rhaliq2');
+
+// HoHA Crazed-shaped 3D TRASH table + BOSSES[room] + for i, typeid in ipairs(const_array)
+$hohC = parse_lua_file($fixtures . '/encounter_hoha_crazed.lua', 'hohonora/encounters/Crazed.lua');
+$hohCCustTargets = array();
+$hohCTrashToBoss = array();
+$hohCBossToAlekson = array();
+foreach ($hohC['script_edges'] as $e) {
+	if ($e['trigger_kind'] === 'death' && ($e['edge_kind'] === 'spawn2' || $e['edge_kind'] === 'unique_spawn')) {
+		$frm = (int)$e['from_npc_id'];
+		$to = (int)$e['to_npc_id'];
+		if ($frm === 211078) {
+			$hohCCustTargets[$to] = $e;
+		}
+		if (($frm === 211074 || $frm === 211075) && ($to === 211084 || $to === 211086)) {
+			$hohCTrashToBoss[$frm . '->' . $to] = $e;
+		}
+		if (($frm === 211084 || $frm === 211086) && $to === 211108) {
+			$hohCBossToAlekson[$frm] = true;
+		}
+	}
+}
+assert_true(isset($hohCCustTargets[211082]) && isset($hohCCustTargets[211074]) && isset($hohCCustTargets[211075]), 'Crazed Custodian spawns Miranda + 3D TRASH types');
+assert_true($hohCCustTargets[211074]['x'] === null && $hohCCustTargets[211074]['y'] === null, 'Crazed (0,0) sentinel coords kept null');
+assert_true((float)$hohCCustTargets[211075]['x'] === -2958.0 && (float)$hohCCustTargets[211075]['y'] === -1552.0, 'Crazed room 2 trash coords preserved');
+assert_true(count($hohCTrashToBoss) >= 2, 'Crazed trash death expands BOSSES[room] unique_spawn');
+assert_true(count($hohCBossToAlekson) === 2, 'Crazed bosses expand EventSuccess -> Alekson2');
+
+// ChooseRandom(ARR[1], ARR[2]) + ARR[math.random(N)]
+$rndEnc = parse_lua_file($fixtures . '/encounter_random_table_spawns.lua', 'postorms/encounters/RandomPool.lua');
+$rndTargets = array();
+foreach ($rndEnc['script_edges'] as $e) {
+	if ($e['trigger_kind'] === 'death' && $e['edge_kind'] === 'spawn2' && (int)$e['from_npc_id'] === 154091) {
+		$rndTargets[(int)$e['to_npc_id']] = $e['confidence'];
+	}
+}
+assert_true(isset($rndTargets[210466]) && isset($rndTargets[210465]) && $rndTargets[210466] === 'choose_random', 'ChooseRandom(ARR[1], ARR[2]) resolves array elements');
+assert_true(isset($rndTargets[154353]) && isset($rndTargets[154354]) && isset($rndTargets[154355]) && $rndTargets[154353] === 'table_field', 'ARR[math.random(N)] resolves flat array elements');
+
 fwrite(STDOUT, "\nLimitations (by design):\n");
 fwrite(STDOUT, "- Multiline check_turn_in / count_handed_item tables are not extracted.\n");
 fwrite(STDOUT, "- Variable item ids and ChooseRandom/math.random item rewards are not invented.\n");

@@ -367,52 +367,294 @@ function resolve_lua_int_token($token, $locals) {
 }
 
 /**
- * local NAME = { 123, 456, ... } int array tables (first assignment wins).
+ * Extract top-level { ... } balanced child slices inside a Lua table body.
  */
-function extract_lua_local_int_arrays($text) {
+function lua_extract_top_level_braces($inner) {
+	$slices = array();
+	$len = strlen($inner);
+	$i = 0;
+	while ($i < $len) {
+		$ch = $inner[$i];
+		if ($ch === '"' || $ch === "'") {
+			$q = $ch;
+			$i++;
+			while ($i < $len) {
+				if ($inner[$i] === '\\') {
+					$i += 2;
+					continue;
+				}
+				if ($inner[$i] === $q) {
+					$i++;
+					break;
+				}
+				$i++;
+			}
+			continue;
+		}
+		if ($ch === '{') {
+			$sl = lua_slice_balanced($inner, $i);
+			if ($sl === null) {
+				break;
+			}
+			$slices[] = $sl;
+			$i += strlen($sl);
+			continue;
+		}
+		$i++;
+	}
+	return $slices;
+}
+
+/**
+ * Split a flat Lua table row { a, b, c } into 1-based column values
+ * (int/float literals or resolved local int consts; null for other expressions).
+ */
+function lua_parse_tuple_row($rowSlice, $locals) {
+	$inner = substr($rowSlice, 1, -1);
+	$parts = array();
+	$len = strlen($inner);
+	$start = 0;
+	$depth = 0;
+	for ($i = 0; $i < $len; $i++) {
+		$ch = $inner[$i];
+		if ($ch === '"' || $ch === "'") {
+			$q = $ch;
+			$i++;
+			while ($i < $len) {
+				if ($inner[$i] === '\\') {
+					$i++;
+				} elseif ($inner[$i] === $q) {
+					break;
+				}
+				$i++;
+			}
+			continue;
+		}
+		if ($ch === '(' || $ch === '{' || $ch === '[') {
+			$depth++;
+		} elseif ($ch === ')' || $ch === '}' || $ch === ']') {
+			$depth--;
+		} elseif ($ch === ',' && $depth === 0) {
+			$parts[] = trim(substr($inner, $start, $i - $start));
+			$start = $i + 1;
+		}
+	}
+	$tail = trim(substr($inner, $start));
+	if ($tail !== '') {
+		$parts[] = $tail;
+	}
+	$row = array();
+	$col = 1;
+	foreach ($parts as $p) {
+		if ($p === '') {
+			$col++;
+			continue;
+		}
+		if (preg_match('/^-?\d+$/', $p)) {
+			$row[$col] = (int)$p;
+		} elseif (preg_match('/^-?\d+\.\d+$/', $p)) {
+			$row[$col] = (float)$p;
+		} else {
+			$resolved = resolve_lua_int_token($p, $locals);
+			$row[$col] = ($resolved !== null) ? (int)$resolved : null;
+		}
+		$col++;
+	}
+	return $row;
+}
+
+/**
+ * local NAME = { 123, 456, ... } or { CONST1, CONST2, ... } flat int array tables (first assignment wins).
+ * Skips nested tables (handled by extract_lua_tuple_tables) and key=value structs.
+ */
+function extract_lua_local_int_arrays($text, $locals = null) {
+	$text = lua_mask_comments($text);
+	if ($locals === null) {
+		$locals = extract_lua_local_int_consts($text);
+	}
 	$map = array();
-	if (!preg_match_all('/\blocal\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\{([^}]*)\}/s', $text, $m, PREG_SET_ORDER)) {
+	if (!preg_match_all('/\blocal\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\{/s', $text, $m, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
 		return $map;
 	}
 	foreach ($m as $hit) {
-		if (isset($map[$hit[1]])) {
+		$name = $hit[1][0];
+		if (isset($map[$name])) {
+			continue;
+		}
+		$bracePos = $hit[0][1] + strlen($hit[0][0]) - 1;
+		$slice = lua_slice_balanced($text, $bracePos);
+		if ($slice === null) {
+			continue;
+		}
+		$inner = substr($slice, 1, -1);
+		if (strpos($inner, '{') !== false) {
+			continue;
+		}
+		if (preg_match('/[A-Za-z_][A-Za-z0-9_]*\s*=/', $inner)) {
+			continue;
+		}
+		$parts = preg_split('/\s*,\s*/', trim($inner));
+		if ($parts === false) {
 			continue;
 		}
 		$ids = array();
-		if (preg_match_all('/\b(\d{3,})\b/', $hit[2], $nums)) {
-			foreach ($nums[1] as $n) {
-				$ids[] = (int)$n;
+		$valid = true;
+		foreach ($parts as $part) {
+			$part = trim($part);
+			if ($part === '') {
+				continue;
 			}
+			$v = resolve_lua_int_token($part, $locals);
+			if ($v === null || $v < 100) {
+				$valid = false;
+				break;
+			}
+			$ids[] = (int)$v;
 		}
-		if (count($ids) > 0) {
-			$map[$hit[1]] = $ids;
+		if ($valid && count($ids) > 0) {
+			$map[$name] = $ids;
 		}
 	}
 	return $map;
 }
 
 /**
- * Expand for _, var in ipairs(ARRAY) registrations into per-id bindings.
+ * Extract 2D and 3D local tuple-row tables:
+ *   local ATTACKERS = { { 211105, 930, 1968, 64, 4 }, ... }
+ *   local BOSS_TABLE = { [44] = { DARWOL_TYPE, 0, 280, -247, 0, "..." }, ... }
+ *   local TRASH = { { { CRAZED1_TYPE, 0, 0, -2484, -1699 }, ... }, ... }
+ * Returns map name => array('depth' => 2|3, 'rows' => list of 1-based col=>val arrays).
  */
-function expand_binding_from_ipairs_loop($text, $binding, $arrays) {
+function extract_lua_tuple_tables($text, $locals = null) {
+	$text = lua_mask_comments($text);
+	if ($locals === null) {
+		$locals = extract_lua_local_int_consts($text);
+	}
+	$map = array();
+	if (!preg_match_all('/\blocal\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\{/s', $text, $m, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
+		return $map;
+	}
+	foreach ($m as $hit) {
+		$name = $hit[1][0];
+		if (isset($map[$name])) {
+			continue;
+		}
+		$bracePos = $hit[0][1] + strlen($hit[0][0]) - 1;
+		$slice = lua_slice_balanced($text, $bracePos);
+		if ($slice === null) {
+			continue;
+		}
+		$inner = substr($slice, 1, -1);
+		if (strpos($inner, '{') === false) {
+			continue;
+		}
+		$children = lua_extract_top_level_braces($inner);
+		if (count($children) === 0) {
+			continue;
+		}
+		$is3d = false;
+		foreach ($children as $child) {
+			if (strpos(substr($child, 1, -1), '{') !== false) {
+				$is3d = true;
+				break;
+			}
+		}
+		$rows = array();
+		if ($is3d) {
+			foreach ($children as $groupSlice) {
+				$subSlices = lua_extract_top_level_braces(substr($groupSlice, 1, -1));
+				foreach ($subSlices as $sub) {
+					if (strpos(substr($sub, 1, -1), '{') !== false) {
+						continue;
+					}
+					$row = lua_parse_tuple_row($sub, $locals);
+					if (count($row) > 0) {
+						$rows[] = $row;
+					}
+				}
+			}
+		} else {
+			foreach ($children as $rowSlice) {
+				if (preg_match('/[A-Za-z_][A-Za-z0-9_]*\s*=/', substr($rowSlice, 1, -1))) {
+					continue;
+				}
+				$row = lua_parse_tuple_row($rowSlice, $locals);
+				if (count($row) > 0) {
+					$rows[] = $row;
+				}
+			}
+		}
+		if (count($rows) > 0) {
+			$map[$name] = array(
+				'depth' => $is3d ? 3 : 2,
+				'rows' => $rows,
+			);
+		}
+	}
+	return $map;
+}
+
+/**
+ * Expand for k, var in ipairs/pairs(ARRAY) registrations into per-id bindings.
+ * Supports both flat int arrays (var) and tuple-row tables (var[col]).
+ */
+function expand_binding_from_ipairs_loop($text, $binding, $arrays, $tupleTables = array()) {
 	$token = $binding['npc_token'];
+	$colIdx = isset($binding['_npc_col']) ? $binding['_npc_col'] : null;
 	$offset = isset($binding['_match_offset']) ? (int)$binding['_match_offset'] : 0;
 	$windowStart = max(0, $offset - 1200);
 	$window = substr($text, $windowStart, $offset - $windowStart);
-	$re = '/\bfor\s+_\s*,\s*' . preg_quote($token, '/') . '\s+in\s+ipairs\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)/i';
-	if (!preg_match_all($re, $window, $m, PREG_SET_ORDER)) {
+	$re = '/\bfor\s+([A-Za-z_][A-Za-z0-9_]*)\s*,\s*' . preg_quote($token, '/') . '\s+in\s+i?pairs\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)/i';
+	if (!preg_match_all($re, $window, $m, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
 		return null;
 	}
 	$last = $m[count($m) - 1];
-	$arrName = $last[1];
-	if (!isset($arrays[$arrName]) || count($arrays[$arrName]) === 0) {
+	$keyVar = $last[1][0];
+	$arrName = $last[2][0];
+	$loopTail = substr($window, $last[0][1] + strlen($last[0][0]));
+	$ids = array();
+	if ($colIdx !== null) {
+		if (!isset($tupleTables[$arrName]) || count($tupleTables[$arrName]['rows']) === 0) {
+			return null;
+		}
+		$seen = array();
+		foreach ($tupleTables[$arrName]['rows'] as $row) {
+			if (isset($row[$colIdx]) && is_int($row[$colIdx]) && $row[$colIdx] >= 1000 && !isset($seen[$row[$colIdx]])) {
+				$seen[$row[$colIdx]] = true;
+				$ids[] = (int)$row[$colIdx];
+			}
+		}
+	} else {
+		if (!isset($arrays[$arrName]) || count($arrays[$arrName]) === 0) {
+			return null;
+		}
+		$ids = $arrays[$arrName];
+	}
+	if (count($ids) === 0) {
+		return null;
+	}
+	// Respect simple loop-index split: if ( i < N ) then ... else ...
+	if ($keyVar !== '_' && preg_match('/\bif\s*\(?\s*' . preg_quote($keyVar, '/') . '\s*(<=?)\s*(\d+)\s*\)?\s*then\b(.*)$/is', $loopTail, $gm)) {
+		$cmp = $gm[1];
+		$lim = (int)$gm[2];
+		$afterThen = $gm[3];
+		$cutoff = ($cmp === '<') ? ($lim - 1) : $lim; // 1-based Lua index count for then-branch
+		if (!preg_match('/\bend\b/i', $afterThen)) {
+			if (preg_match('/\belse\b/i', $afterThen)) {
+				$ids = array_slice($ids, max(0, $cutoff));
+			} else {
+				$ids = array_slice($ids, 0, max(0, $cutoff));
+			}
+		}
+	}
+	if (count($ids) === 0) {
 		return null;
 	}
 	$out = array();
-	foreach ($arrays[$arrName] as $id) {
+	foreach ($ids as $id) {
 		$b = $binding;
 		$b['npc_id'] = (int)$id;
-		unset($b['_match_offset']);
+		unset($b['_match_offset'], $b['_npc_col']);
 		$out[] = $b;
 	}
 	return $out;
@@ -424,10 +666,10 @@ function expand_binding_from_ipairs_loop($text, $binding, $arrays) {
  * $sourceNpcId null = classic handler (importer attributes to stem NPC).
  */
 /**
- * Resolve eq.ChooseRandom(a, b, …) args to literal/local-const NPC ids.
+ * Resolve eq.ChooseRandom(a, b, …) args to literal/local-const/array[N] NPC ids.
  * Returns null when any arg is non-resolvable (caller treats as dynamic).
  */
-function resolve_choose_random_npc_ids($argList, $locals) {
+function resolve_choose_random_npc_ids($argList, $locals, $flatArrays = array()) {
 	$parts = preg_split('/\s*,\s*/', trim($argList));
 	if ($parts === false || count($parts) === 0) {
 		return null;
@@ -440,6 +682,13 @@ function resolve_choose_random_npc_ids($argList, $locals) {
 			return null;
 		}
 		$v = resolve_lua_int_token($part, $locals);
+		if ($v === null && preg_match('/^([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*(\d+)\s*\]$/', $part, $am)) {
+			$arrName = $am[1];
+			$idx = (int)$am[2] - 1;
+			if (isset($flatArrays[$arrName][$idx])) {
+				$v = (int)$flatArrays[$arrName][$idx];
+			}
+		}
 		if ($v === null || $v <= 0) {
 			return null;
 		}
@@ -1190,10 +1439,11 @@ function extract_literal_spawns_from_lines($lines, $rel, $lineOffset, $locals = 
 function extract_npc_event_bindings($text) {
 	$text = lua_mask_comments($text);
 	$locals = extract_lua_local_int_consts($text);
-	$arrays = extract_lua_local_int_arrays($text);
+	$arrays = extract_lua_local_int_arrays($text, $locals);
+	$tupleTables = extract_lua_tuple_tables($text, $locals);
 	$text = str_replace(array("\r\n", "\r"), "\n", $text);
 	$out = array();
-	$re = '/\beq\.register_npc_event\s*\(\s*(?:"([^"]+)"|\'([^\']+)\'|([^,\s]+))\s*,\s*Event\.([A-Za-z_][A-Za-z0-9_]*)\s*,\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*/i';
+	$re = '/\beq\.register_npc_event\s*\(\s*(?:"([^"]+)"|\'([^\']+)\'|([^,\s]+))\s*,\s*Event\.([A-Za-z_][A-Za-z0-9_]*)\s*,\s*([A-Za-z_][A-Za-z0-9_]*|\d+)(?:\s*\[\s*(\d+)\s*\])?\s*/i';
 	if (!preg_match_all($re, $text, $matches, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
 		return $out;
 	}
@@ -1209,13 +1459,18 @@ function extract_npc_event_bindings($text) {
 		}
 		$event = strtolower($m[4][0]);
 		$token = $m[5][0];
+		$colIdx = (isset($m[6][0]) && $m[6][0] !== '') ? (int)$m[6][0] : null;
 		$matchStart = $m[0][1];
 		$i = $matchStart + strlen($m[0][0]);
 		$npcId = null;
-		if (ctype_digit($token)) {
-			$npcId = (int)$token;
-		} elseif (isset($locals[$token])) {
-			$npcId = $locals[$token];
+		if ($colIdx === null) {
+			if (ctype_digit($token)) {
+				$npcId = (int)$token;
+			} elseif (isset($locals[$token])) {
+				$npcId = $locals[$token];
+			}
+		} elseif (isset($arrays[$token][$colIdx - 1])) {
+			$npcId = (int)$arrays[$token][$colIdx - 1];
 		}
 		$callback = null;
 		$inlineBody = null;
@@ -1248,9 +1503,10 @@ function extract_npc_event_bindings($text) {
 			'inline_body_start' => $inlineBodyStart,
 			'line_no' => lua_offset_to_line($text, $matchStart),
 			'_match_offset' => $matchStart,
+			'_npc_col' => $colIdx,
 		);
 		if ($npcId === null && preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $token)) {
-			$expanded = expand_binding_from_ipairs_loop($text, $binding, $arrays);
+			$expanded = expand_binding_from_ipairs_loop($text, $binding, $arrays, $tupleTables);
 			if ($expanded !== null) {
 				foreach ($expanded as $eb) {
 					$out[] = $eb;
@@ -1258,7 +1514,7 @@ function extract_npc_event_bindings($text) {
 				continue;
 			}
 		}
-		unset($binding['_match_offset']);
+		unset($binding['_match_offset'], $binding['_npc_col']);
 		$out[] = $binding;
 	}
 	return $out;
