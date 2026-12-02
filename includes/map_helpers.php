@@ -80,6 +80,51 @@ if (!function_exists('map_world_to_canvas')) {
 	}
 }
 
+if (!function_exists('npc_is_nontargetable_bodytype')) {
+	/**
+	 * DB bodytypes that cannot be targeted (constantes $dbbodytypes 11 / 60).
+	 */
+	function npc_is_nontargetable_bodytype($bodytype)
+	{
+		$bt = (int)$bodytype;
+		return ($bt === 11 || $bt === 60);
+	}
+}
+
+if (!function_exists('map_should_render_npc')) {
+	/**
+	 * Whether an NPC should get a map pin.
+	 * Nontargetable bodytypes are skipped unless becomes_targetable (script unlock).
+	 *
+	 * @param array $meta keys: bodytype (optional), becomes_targetable (optional)
+	 */
+	function map_should_render_npc($meta)
+	{
+		if (!is_array($meta)) {
+			return true;
+		}
+		if (!empty($meta['becomes_targetable'])) {
+			return true;
+		}
+		if (isset($meta['bodytype']) && npc_is_nontargetable_bodytype($meta['bodytype'])) {
+			return false;
+		}
+		return true;
+	}
+}
+
+if (!function_exists('map_sql_exclude_nontargetable_bodytypes')) {
+	/** SQL fragment excluding nontargetable bodytypes (11 / 60). */
+	function map_sql_exclude_nontargetable_bodytypes($npc_table)
+	{
+		$npc_table = (string)$npc_table;
+		if ($npc_table === '') {
+			return '';
+		}
+		return " AND $npc_table.bodytype NOT IN (11, 60)";
+	}
+}
+
 if (!function_exists('map_sanitize_spawn_point')) {
 	/**
 	 * Normalize a spawn/nearby point for JSON config (spawn2 /loc axes).
@@ -302,6 +347,7 @@ if (!function_exists('fetch_nearby_npc_spawns')) {
 		if (!empty($HideInvisibleMen)) {
 			$invis = " AND $tbnpctypes.race!=127 AND $tbnpctypes.race!=240";
 		}
+		$nontarget = map_sql_exclude_nontargetable_bodytypes($tbnpctypes);
 
 		$nf = !empty($tbnpcfaction) ? $tbnpcfaction : 'npc_faction';
 		$query = "SELECT $tbnpctypes.id AS npc_id, $tbnpctypes.name AS npc_name,
@@ -318,6 +364,7 @@ if (!function_exists('fetch_nearby_npc_spawns')) {
 			WHERE $tbspawn2.zone = '" . addslashes($zone_short) . "'
 			AND $near_sql
 			$invis
+			$nontarget
 			$filter
 			LIMIT 2000";
 		$result = mysqli_query($db, $query);
@@ -435,6 +482,7 @@ if (!function_exists('fetch_zone_npc_map_spawns')) {
 		if (!empty($HideInvisibleMen)) {
 			$invis = " AND $tbnpctypes.race!=127 AND $tbnpctypes.race!=240";
 		}
+		$nontarget = map_sql_exclude_nontargetable_bodytypes($tbnpctypes);
 		$nf = !empty($tbnpcfaction) ? $tbnpcfaction : 'npc_faction';
 		$query = "SELECT $tbnpctypes.id AS npc_id, $tbnpctypes.name AS npc_name,
 				$tbspawn2.x AS x, $tbspawn2.y AS y, $tbspawn2.z AS z,
@@ -449,6 +497,7 @@ if (!function_exists('fetch_zone_npc_map_spawns')) {
 			LEFT JOIN $nf ON $nf.id = $tbnpctypes.npc_faction_id
 			WHERE $tbspawn2.zone = '" . addslashes($zone_short) . "'
 			$invis
+			$nontarget
 			$filter
 			LIMIT " . (int)$cap;
 		$result = mysqli_query($db, $query);
@@ -1584,17 +1633,49 @@ if (!function_exists('quest_zone_skip_auto_spawn_map')) {
 if (!function_exists('map_quest_spawn_point')) {
 	/**
 	 * Build a labeled Konva spawn point for a quest-related NPC.
+	 * Skips nontargetable bodytypes unless $opts['becomes_targetable'] is set.
+	 *
+	 * @param array $opts optional: becomes_targetable (bool), label (string)
 	 */
-	function map_quest_spawn_point($npc_id, $x, $y, $z, $zone_short, $kind = 'cosspawn', $prefer_quest = true)
+	function map_quest_spawn_point($npc_id, $x, $y, $z, $zone_short, $kind = 'cosspawn', $prefer_quest = true, $opts = array())
 	{
 		$npc_id = (int)$npc_id;
 		if ($npc_id <= 0 || !is_numeric($x) || !is_numeric($y)) {
 			return null;
 		}
+		if (!is_array($opts)) {
+			$opts = array();
+		}
 		$label = 'NPC ' . $npc_id;
-		$name = GetFieldByQuery('name', 'SELECT name FROM npc_types WHERE id=' . $npc_id);
-		if ($name) {
-			$label = function_exists('ReadableNpcName') ? ReadableNpcName($name) : str_replace('_', ' ', $name);
+		$bodytype = null;
+		$row = null;
+		global $db, $tbnpctypes;
+		$tbl = !empty($tbnpctypes) ? $tbnpctypes : 'npc_types';
+		if (!empty($db)) {
+			$q = mysqli_query($db, "SELECT name, bodytype FROM $tbl WHERE id=$npc_id LIMIT 1");
+			if ($q && ($row = mysqli_fetch_assoc($q))) {
+				mysqli_free_result($q);
+			} elseif ($q) {
+				mysqli_free_result($q);
+			}
+		}
+		if ($row) {
+			if (!empty($row['name'])) {
+				$label = function_exists('ReadableNpcName')
+					? ReadableNpcName($row['name'])
+					: str_replace('_', ' ', $row['name']);
+			}
+			$bodytype = isset($row['bodytype']) ? (int)$row['bodytype'] : null;
+		}
+		if (!empty($opts['label'])) {
+			$label = (string)$opts['label'];
+		}
+		$renderMeta = array(
+			'bodytype' => $bodytype,
+			'becomes_targetable' => !empty($opts['becomes_targetable']),
+		);
+		if (!map_should_render_npc($renderMeta)) {
+			return null;
 		}
 		if ($kind !== 'focus' && $kind !== 'cosspawn' && $kind !== 'nearby') {
 			$kind = 'cosspawn';
@@ -1607,6 +1688,9 @@ if (!function_exists('map_quest_spawn_point')) {
 			'npc_id' => $npc_id,
 			'kind' => $kind,
 		);
+		if (!empty($opts['becomes_targetable'])) {
+			$pt['becomes_targetable'] = true;
+		}
 		$url = map_npc_page_url($npc_id, $zone_short, $prefer_quest);
 		if ($url !== '') {
 			$pt['url'] = $url;

@@ -69,9 +69,94 @@ if ($mode == "map") {
 if ($mode == "npcs") {
 	if (map_txt_available($name)) {
 		print "<h2>Map</h2>";
-		$spawn_pts = fetch_zone_succor_spawn($zone);
-		$map_opts = map_with_nearby_options($name, $spawn_pts, array(), array());
-		render_interactive_map($name, $spawn_pts, array(), array(), 'zone', $map_opts);
+		if ($name === 'potimeb') {
+			include_once($includes_dir . 'quest_helpers.php');
+			$potimePhase = isset($_GET['phase']) ? (int)$_GET['phase'] : 1;
+			if ($potimePhase < 1 || $potimePhase > 6) {
+				$potimePhase = 1;
+			}
+			$potimeWave = isset($_GET['wave']) ? (int)$_GET['wave'] : 1;
+			if ($potimeWave < 1 || $potimeWave > 9) {
+				$potimeWave = 1;
+			}
+			if (quest_ensure_potimeb_guide()) {
+				$phaseTitles = array(
+					1 => 'P1 Trials',
+					2 => 'P2 Halls',
+					3 => 'P3 Waves',
+					4 => 'P4 Gods',
+					5 => 'P5 Gods',
+					6 => 'P6 Quarm',
+				);
+				print "<form class='quest-potimeb-map-controls' method='get' action='" . $self . "'>";
+				print "<input type='hidden' name='name' value='potimeb'>";
+				print "<label>Phase <select name='phase' onchange=\"this.form.submit()\">";
+				foreach ($phaseTitles as $pn => $ptitle) {
+					$sel = ($pn === $potimePhase) ? " selected" : "";
+					print "<option value='" . (int)$pn . "'$sel>" . html_attr($ptitle) . "</option>";
+				}
+				print "</select></label> ";
+				if ($potimePhase === 3) {
+					print "<label>Wave <select name='wave' onchange=\"this.form.submit()\">";
+					for ($w = 1; $w <= 9; $w++) {
+						$sel = ($w === $potimeWave) ? " selected" : "";
+						print "<option value='" . (int)$w . "'$sel>Wave " . (int)$w . "</option>";
+					}
+					print "</select></label>";
+				}
+				print "</form>";
+				$mapRaw = potimeb_map_points_for($potimePhase, $potimeWave);
+				$spawn_pts = potimeb_map_render_points($mapRaw);
+				if (count($spawn_pts) === 0) {
+					$spawn_pts = fetch_zone_succor_spawn($zone);
+				}
+				$map_opts = array('showNearby' => false);
+				$fit = (count($spawn_pts) > 0) ? 'spawns' : 'zone';
+				render_interactive_map($name, $spawn_pts, array(), array(), $fit, $map_opts);
+				$caption = isset($phaseTitles[$potimePhase]) ? $phaseTitles[$potimePhase] : ('Phase ' . $potimePhase);
+				if ($potimePhase === 3) {
+					$caption .= ' — wave ' . $potimeWave;
+				}
+				print "<p class='quest-note'>Showing literal spawn pads for <strong>" . html_attr($caption)
+					. "</strong> (from encounter Lua). RNG / GetX pops omitted. Bosses that unlock via script are plotted even if they start nontargetable.</p>";
+			} else {
+				$spawn_pts = fetch_zone_succor_spawn($zone);
+				$map_opts = map_with_nearby_options($name, $spawn_pts, array(), array());
+				render_interactive_map($name, $spawn_pts, array(), array(), 'zone', $map_opts);
+			}
+		} else {
+			$spawn_pts = fetch_zone_succor_spawn($zone);
+			$map_opts = map_with_nearby_options($name, $spawn_pts, array(), array());
+			render_interactive_map($name, $spawn_pts, array(), array(), 'zone', $map_opts);
+		}
+	}
+
+	// Embed Plane of Time B raid guide on the regular zone page.
+	if ($name === 'potimeb' && !empty($AllowQuestsNPC)) {
+		include_once($includes_dir . 'quest_helpers.php');
+		if (quest_ensure_potimeb_guide()) {
+			$encounterLinks = array();
+			if (function_exists('quest_encounter_tables_ready') && quest_encounter_tables_ready($db)) {
+				global $tbquestencounter;
+				$eres = mysqli_query($db, "SELECT id, script_file FROM $tbquestencounter
+					WHERE zone_short='potimeb' ORDER BY display_name, encounter_key");
+				while ($eres && ($er = mysqli_fetch_assoc($eres))) {
+					$sf = isset($er['script_file']) ? str_replace('\\', '/', $er['script_file']) : '';
+					if (preg_match('#(?:^|/)encounters/(Phase[1-6]\w*)\.lua$#i', $sf, $m)) {
+						$key = strtolower($m[1]);
+						$encounterLinks[$key] = $root_url . 'quests/zones.php?aZone=potimeb#encounter-' . (int)$er['id'];
+					}
+				}
+				if ($eres) {
+					mysqli_free_result($eres);
+				}
+			}
+			print "<h2 id=\"raid-guide\">Plane of Time B raid guide</h2>";
+			quest_print_potimeb_guide($db, array(
+				'root_url' => $root_url,
+				'encounter_links' => $encounterLinks,
+			));
+		}
 	}
 
 	$query = "SELECT $tbnpctypes.id,$tbnpctypes.class,$tbnpctypes.level,$tbnpctypes.maxlevel,$tbnpctypes.race,$tbnpctypes.name,$tbnpctypes.maxlevel
@@ -82,11 +167,21 @@ if ($mode == "npcs") {
 	if ($HideInvisibleMen == TRUE) {
 		$query .= " AND $tbnpctypes.race!=127 AND $tbnpctypes.race!=240";
 	}
+	// potimea is dial/controller only — hide nontargetable bodytypes from the bestiary.
+	if ($name === 'potimea') {
+		$query .= " AND $tbnpctypes.bodytype NOT IN (11, 60)";
+	}
 	$query .= " GROUP BY $tbnpctypes.id";
 	$query .= " ORDER BY $order";
 	$result = mysqli_query($db, $query) or message_die('zone.php', 'MYSQL_QUERY', $query, mysqli_error($db));
 
-	if (mysqli_num_rows($result) > 0) {
+	$bestiaryRows = array();
+	while ($row = mysqli_fetch_array($result)) {
+		if ((ReadableNpcName($row["name"])) != '') {
+			$bestiaryRows[] = $row;
+		}
+	}
+	if (count($bestiaryRows) > 0) {
 		print "<h2>Bestiary</h2>(***no spawn table)";
 		print "<div class='zone-information'><table class='bestiary' border=0 width='100%' cellpadding='5' cellspacing='0'><tr>";
 		print "<td align='left'  class='menuh'><b><a href='" . $self . "?name=" . $name_q . "&order=name'>Name</a></b></td>";
@@ -95,33 +190,33 @@ if ($mode == "npcs") {
 		print "<td align='left' class='menuh'><b>Type</b></td>";
 
 		$RowClass = "lr";
-		while ($row = mysqli_fetch_array($result)) {
-			if ((ReadableNpcName($row["name"])) != '') {
-				$nospawn = "";
-				if (!HasSpawnTable($row["id"])) {
-					$nospawn = "***";
-				}
-				print "<tr class='" . $RowClass . "'>";
-				print "<td><a href=npc.php?id=" . $row["id"] . ">$nospawn" . ReadableNpcName($row["name"]) . "</a>";
+		foreach ($bestiaryRows as $row) {
+			$nospawn = "";
+			if (!HasSpawnTable($row["id"])) {
+				$nospawn = "***";
+			}
+			print "<tr class='" . $RowClass . "'>";
+			print "<td><a href=npc.php?id=" . $row["id"] . ">$nospawn" . ReadableNpcName($row["name"]) . "</a>";
 
-				if ($row['maxlevel'] == 0) {
-					$MaxLevel = $row['level'];
-				} else {
-					$MaxLevel = $row['maxlevel'];
-				}
+			if ($row['maxlevel'] == 0) {
+				$MaxLevel = $row['level'];
+			} else {
+				$MaxLevel = $row['maxlevel'];
+			}
 
-				print "</td><td align=left>" . $row["level"] . " - " . $MaxLevel . " </td>";
-				print "<td align=left>" . $dbiracenames[$row["race"]] . "</td>";
-				print "<td align=left>" . NpcTypeFromName($row["name"]) . "</td></tr>";
+			print "</td><td align=left>" . $row["level"] . " - " . $MaxLevel . " </td>";
+			print "<td align=left>" . $dbiracenames[$row["race"]] . "</td>";
+			print "<td align=left>" . NpcTypeFromName($row["name"]) . "</td></tr>";
 
-				if ($RowClass == "lr") {
-					$RowClass = "dr";
-				} else {
-					$RowClass = "lr";
-				}
+			if ($RowClass == "lr") {
+				$RowClass = "dr";
+			} else {
+				$RowClass = "lr";
 			}
 		}
 		print "</table>";
+	} elseif ($name === 'potimea') {
+		print "<h2>Bestiary</h2><p class='quest-note'>No targetable NPCs (entry/controller zone).</p>";
 	} else {
 		print "<br /><b>No NPCs Found</b>";
 	}
@@ -141,6 +236,9 @@ if ($mode == "items") {
 	WHERE $tbzones.short_name='$name'
 	AND $tbnpctypes.id DIV 1000 = $tbzones.zoneidnumber";
 
+	if ($name === 'potimea') {
+		$query .= " AND $tbnpctypes.bodytype NOT IN (11, 60)";
+	}
 	if ($MerchantsDontDropStuff == TRUE) {
 		foreach ($dbmerchants as $c) {
 			$query .= " AND $tbnpctypes.class!=$c";
@@ -350,8 +448,10 @@ if ($DisplayTaskInfo == TRUE) {
 }
 if ($AllowQuestsNPC == TRUE) {
 	print "<li><a href='" . html_attr($root_url . "quests/zones.php?aZone=" . $name_q) . "'>" . $zone_label . " Quest NPCs</a>";
-	if ($name === 'potimea' || $name === 'potimeb') {
-		print "<li><a href='" . html_attr($root_url . "quests/potimeb.php") . "'>Plane of Time B raid guide</a>";
+	if ($name === 'potimeb') {
+		print "<li><a href='" . $self . "?name=potimeb#raid-guide'>Plane of Time B raid guide</a>";
+	} elseif ($name === 'potimea') {
+		print "<li><a href='" . html_attr($root_url . "zone.php?name=potimeb#raid-guide") . "'>Plane of Time B raid guide</a>";
 	}
 }
 print "</ul></div>";

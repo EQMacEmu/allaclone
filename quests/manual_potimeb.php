@@ -33,7 +33,7 @@ function potimeb_overlay_note(&$parsed, $npcId, $keyword, $kind, $text, $script)
 
 /**
  * Authoritative Plane of Time B progression catalog (mirrors quest Lua).
- * Used by quests/potimeb.php and encounter-card walkthroughs.
+ * Used by zone.php (embedded raid guide + maps) and encounter-card walkthroughs.
  *
  * @return array
  */
@@ -693,4 +693,315 @@ function apply_potimeb_phases_manual_overlay(&$parsed, $rel) {
 	$parsed['has_named_say_trade'] = true;
 	$parsed['manual_overlay'] = 'potimeb_phases';
 	return true;
+}
+
+/**
+ * Build one curated spawn marker (spawn2 X/Y/Z). Controllers omitted.
+ *
+ * @return array{npc_id:int,x:float,y:float,z:float,label:string,role:string,becomes_targetable:bool}
+ */
+function potimeb_map_pt($npc_id, $x, $y, $z, $label, $role = 'trash', $becomes_targetable = false) {
+	return array(
+		'npc_id' => (int)$npc_id,
+		'x' => (float)$x,
+		'y' => (float)$y,
+		'z' => (float)$z,
+		'label' => (string)$label,
+		'role' => (string)$role,
+		'becomes_targetable' => (bool)$becomes_targetable,
+	);
+}
+
+/**
+ * Literal P1–P6 spawn pads from potimeb/encounters/Phase*.lua (no RNG / GetX).
+ * Phase 3 is keyed by wave 1–9. Bosses that unlock via SetBodyType are flagged becomes_targetable.
+ *
+ * @return array
+ */
+function potimeb_map_spawns() {
+	static $data = null;
+	if ($data !== null) {
+		return $data;
+	}
+
+	$p3BossLocs = array(
+		1 => array(array(1230, 910), array(1230, 890)),
+		2 => array(array(1260, 970), array(1260, 950)),
+		3 => array(array(1230, 1330), array(1230, 1310)),
+		4 => array(array(1260, 1270), array(1260, 1250)),
+		5 => array(array(1280, 1030), array(1280, 1010)),
+		6 => array(array(1280, 1210), array(1280, 1190)),
+		7 => array(array(1300, 1150), array(1300, 1130)),
+		8 => array(array(1300, 1090), array(1300, 1070)),
+		9 => array(array(1563, 1110), array(1492, 1110)),
+	);
+	$p3BossIds = array(
+		1 => array(223084, 223083),
+		2 => array(223090, 223091),
+		3 => array(223096, 223097),
+		4 => array(223101, 223105),
+		5 => array(223109, 223108),
+		6 => array(223115, 223116),
+		7 => array(223124, 223123),
+		8 => array(223132, 223131),
+		9 => array(223134, 223133),
+	);
+	$p3BossNames = array(
+		1 => array('A Ferocious Warboar', 'Deathbringer Blackheart'),
+		2 => array('Xeroan Xi`Geruonask', 'Kraksmaal Fir`Dethsalsin'),
+		3 => array('A Deadly Warboar', 'Deathbringer Skullsmash'),
+		4 => array('Herlsoakian', 'Sinrunal Gorgedreal'),
+		5 => array('Deathbringer Rianit', 'A Needletusk Warboar'),
+		6 => array('Xerskel Gerodnsal', 'Dersool Fal`Giersnaol'),
+		7 => array('Undead Squad Leader', 'Dark Knight of Terris'),
+		8 => array('Champion of Torment', 'Dreamwarp'),
+		9 => array('Avatar of the Elements', 'Supernatural Guardian'),
+	);
+	// Trash pads from SPAWN_LOCS indices 3–10 (Lua 1-based pairs 3..10).
+	$p3TrashPads = array(
+		array(1200, 1185), array(1200, 1135), array(1200, 1085), array(1200, 1035),
+		array(1150, 1185), array(1150, 1135), array(1150, 1085), array(1150, 1035),
+	);
+	$p3TrashIds = array(
+		1 => array(223079, 223081, 223082, 223080, 223081, 223079, 223081, 223079),
+		2 => array(223085, 223087, 223088, 223087, 223086, 223089, 223086, 223085),
+		3 => array(223092, 223094, 223093, 223095, 223094, 223092, 223094, 223092),
+		4 => array(223099, 223103, 223135, 223102, 223104, 223098, 223103, 223100),
+		5 => array(223106, 223107, 223106, 223107, 223094, 223092, 223107, 223106),
+		6 => array(223111, 223114, 223111, 223110, 223113, 223112, 223110, 223112),
+		7 => array(223122, 223122, 223122, 223121, 223120, 223117, 223119, 223118),
+		8 => array(223125, 223129, 223127, 223130, 223128, 223126, 223128, 223125),
+		9 => array(),
+	);
+
+	$p3Waves = array();
+	for ($w = 1; $w <= 9; $w++) {
+		$pts = array();
+		$zBoss = ($w === 9) ? 386.75 : 359.375;
+		foreach ($p3BossLocs[$w] as $i => $xy) {
+			$pts[] = potimeb_map_pt(
+				$p3BossIds[$w][$i],
+				$xy[0],
+				$xy[1],
+				$zBoss,
+				$p3BossNames[$w][$i],
+				'boss',
+				true
+			);
+		}
+		foreach ($p3TrashIds[$w] as $i => $tid) {
+			if (!isset($p3TrashPads[$i])) {
+				break;
+			}
+			$pts[] = potimeb_map_pt($tid, $p3TrashPads[$i][0], $p3TrashPads[$i][1], 357, 'Wave trash', 'trash', false);
+		}
+		$p3Waves[$w] = $pts;
+	}
+
+	// Phase 2: first XY of each MOBS row (Phase2.lua).
+	$p2Rows = array(
+		array(223047, 253, 1459, 493, 'An Elemental Stonefist'),
+		array(223048, 300, 1439, 493, 'An Elemental Stonefist'),
+		array(223049, 153, 1654, 493, 'An Elemental Stonefist'),
+		array(223050, 151, 1684, 493, 'An Elemental Stonefist'),
+		array(223045, 275, 1386, 493, 'An Unholy Rock Fiend'),
+		array(223046, 251, 1413, 493, 'An Unholy Rock Fiend'),
+		array(223051, 190, 1329, 494, 'Champion of Korascian'),
+		array(223052, 190, 1358, 494, 'Champion of Korascian'),
+		array(223053, 229, 1557, 493, 'Champion of Korascian'),
+		array(223054, 269, 1626, 493, 'Champion of Korascian'),
+		array(223075, 438, 1470, 499, 'Windshapen Warlord of Air', 'named', true),
+		array(223072, 436, 1535, 499, 'Earthen Overseer', 'named', true),
+		array(223055, 242, 1118, 497, 'an undead guardian'),
+		array(223056, 114, 1140, 494, 'an undead guardian'),
+		array(223057, 106, 1108, 494, 'an undead guardian'),
+		array(223058, 289, 1087, 494, 'an undead guardian'),
+		array(223059, 386, 1104, 496, 'a summoned guardian'),
+		array(223076, 439, 1109, 500, 'Ralthos Enrok', 'named', true),
+		array(223060, 130, 885, 496, 'A Crustacean Champion'),
+		array(223061, 131, 907, 496, 'A Crustacean Champion'),
+		array(223062, 207, 816, 496, 'A Deepwater Assassin'),
+		array(223063, 232, 875, 494, 'A Deepwater Assassin'),
+		array(223064, 212, 637, 496, 'A Ferocious Warboar'),
+		array(223065, 243, 586, 496, 'A Ferocious Warboar'),
+		array(223070, 132, 591, 496, 'A Fire Etched Doombringer'),
+		array(223071, 141, 611, 496, 'A Fire Etched Doombringer'),
+		array(223066, 166, 613, 496, 'A Smoldering Elemental'),
+		array(223067, 174, 579, 496, 'A Smoldering Elemental'),
+		array(223068, 173, 826, 496, 'A Watercrafted Hunter'),
+		array(223069, 184, 860, 496, 'A Watercrafted Hunter'),
+		array(223074, 109, 865, 500, 'War Shapen Emissary', 'named', true),
+		array(223073, 105, 573, 500, 'Gutripping War Beast', 'named', true),
+	);
+	$p2Pts = array();
+	foreach ($p2Rows as $r) {
+		$role = isset($r[5]) ? $r[5] : 'trash';
+		$bt = !empty($r[6]);
+		$p2Pts[] = potimeb_map_pt($r[0], $r[1], $r[2], $r[3], $r[4], $role, $bt);
+	}
+
+	$p5Trash = array(
+		223148 => array(-139, 207, 5.625, -122, 207, 5.625, -139, 194, 5.625, -122, 194, 5.625, -139, 179, 5.625, -122, 179, 5.625),
+		223149 => array(-122, 166, 8.75, -139, 166, 8.75, -122, 152, 8.75, -139, 152, 8.75, -157, 194, 8.75, -157, 166, 8.75),
+		223147 => array(-103, -133, 9.375, -132, -151, 9.375),
+		223145 => array(-103, -151, 10, -120, -115, 10, -118, -133, 10, -116, -151, 10, -132, -133, 10),
+		223146 => array(-146, -115, 10, -146, -133, 10, -146, -151, 10, -161, -133, 10, -161, -151, 10),
+		223150 => array(80, -135, 6.25, 100, -135, 6.25, 80, -150, 6.25, 100, -150, 6.25, 120, -150, 6.25, 80, -163, 6.25),
+		223151 => array(100, -163, 7.5, 80, -175, 7.5, 100, -175, 7.5, 120, -175, 7.5, 80, -186, 7.5, 100, -186, 7.5),
+		223152 => array(120, 83, 4.375, 120, 103, 4.375, 139, 83, 4.375, 139, 103, 4.375, 139, 121, 4.375, 158, 83, 4.375),
+		223153 => array(158, 103, 4.375, 177, 83, 4.375, 177, 103, 4.375, 177, 121, 4.375, 195, 83, 4.375, 195, 103, 4.375),
+	);
+	$p5Pts = array(
+		potimeb_map_pt(223004, -255, 248, 27.501, 'Cazic-Thule', 'boss', false),
+		potimeb_map_pt(223005, -303, -301, 35.626, 'Bertoxxulous', 'boss', false),
+		potimeb_map_pt(223006, 274, -279, 18.751, 'Rallos Zek', 'boss', false),
+		potimeb_map_pt(223007, 302, 309, 25, 'Innoruuk', 'boss', false),
+		potimeb_map_pt(223156, 211, 303, 7.5, 'guardian of the dark prince', 'add', false),
+		potimeb_map_pt(223156, 207, 232, 7.5, 'guardian of the dark prince', 'add', false),
+		potimeb_map_pt(223157, 324, 210, 7.5, 'a hatebringer of Innoruuk', 'add', false),
+		potimeb_map_pt(223157, 325, 268, 7.5, 'a hatebringer of Innoruuk', 'add', false),
+	);
+	foreach ($p5Trash as $nid => $flat) {
+		for ($i = 0; $i + 2 < count($flat); $i += 3) {
+			$p5Pts[] = potimeb_map_pt($nid, $flat[$i], $flat[$i + 1], $flat[$i + 2], 'Phase 5 trash', 'trash', false);
+		}
+	}
+
+	$data = array(
+		1 => array(
+			'title' => 'Phase 1 — Five elemental trials',
+			'points' => array(
+				// Earth
+				potimeb_map_pt(223030, 40, 1642, 495.308, 'a pile of living rubble', 'trash', false),
+				potimeb_map_pt(223030, 65, 1608, 496, 'a pile of living rubble', 'trash', false),
+				potimeb_map_pt(223030, 65, 1677, 496, 'a pile of living rubble', 'trash', false),
+				potimeb_map_pt(223032, 71, 1646, 500, 'Terlok of Earth', 'boss', true),
+				// Air
+				potimeb_map_pt(223038, -10, 1336, 494.464, 'An Air Phoenix Noble', 'trash', false),
+				potimeb_map_pt(223038, -10, 1373, 494.06, 'An Air Phoenix Noble', 'trash', false),
+				potimeb_map_pt(223038, -58, 1336, 494.695, 'An Air Phoenix Noble', 'trash', false),
+				potimeb_map_pt(223038, -58, 1373, 494.243, 'An Air Phoenix Noble', 'trash', false),
+				potimeb_map_pt(223044, 68, 1355, 504, 'Neimon of Air', 'boss', true),
+				// Undead (initial wave)
+				potimeb_map_pt(223029, 68, 1109, 500, 'Rythor of the Undead', 'boss', true),
+				potimeb_map_pt(223019, 44, 1082, 495, 'an undead guardian', 'trash', false),
+				potimeb_map_pt(223019, 44, 1109, 495, 'an undead guardian', 'trash', false),
+				potimeb_map_pt(223019, 44, 1135, 495, 'an undead guardian', 'trash', false),
+				// Water
+				potimeb_map_pt(223037, 68, 867, 500, 'Anar of Water', 'boss', false),
+				potimeb_map_pt(223035, 49, 842, 496, 'a triloun gatherer', 'trash', false),
+				potimeb_map_pt(223036, 49, 889, 496, 'a triloun gatherer', 'trash', false),
+				// Fire
+				potimeb_map_pt(223018, 68, 573, 504, 'Kazrok of Fire', 'boss', true),
+				potimeb_map_pt(223010, 46, 542, 496, 'a flame mephit', 'trash', false),
+				potimeb_map_pt(223009, 46, 571, 496, 'a flame mephit', 'trash', false),
+				potimeb_map_pt(223010, 46, 604, 496, 'a flame mephit', 'trash', false),
+			),
+		),
+		2 => array(
+			'title' => 'Phase 2 — Combined halls',
+			'points' => $p2Pts,
+		),
+		3 => array(
+			'title' => 'Phase 3 — Nine waves',
+			'waves' => $p3Waves,
+		),
+		4 => array(
+			'title' => 'Phase 4 — Four gods',
+			'points' => array(
+				potimeb_map_pt(223003, -320, -316, 363.75, 'Saryrn', 'boss', false),
+				potimeb_map_pt(223002, -310, 307, 380.25, 'Terris Thule', 'boss', false),
+				potimeb_map_pt(223001, 405, -84, 370.625, 'Tallon Zek', 'boss', false),
+				potimeb_map_pt(223000, 405, 75, 370.625, 'Vallon Zek', 'boss', false),
+				potimeb_map_pt(223136, -349, -230, 354.375, 'Saryrn add pad', 'add', false),
+				potimeb_map_pt(223136, -219, -348, 354.375, 'Saryrn add pad', 'add', false),
+				potimeb_map_pt(223136, -325, -273, 357, 'Saryrn add pad', 'add', false),
+				potimeb_map_pt(223136, -275, -330, 357, 'Saryrn add pad', 'add', false),
+				potimeb_map_pt(223141, -245, 358, 353, 'Terris add pad', 'add', false),
+				potimeb_map_pt(223141, -359, 209, 353, 'Terris add pad', 'add', false),
+				potimeb_map_pt(223141, -205, 271, 352, 'Terris add pad', 'add', false),
+				potimeb_map_pt(223141, -277, 208, 352, 'Terris add pad', 'add', false),
+			),
+		),
+		5 => array(
+			'title' => 'Phase 5 — Four gods',
+			'points' => $p5Pts,
+		),
+		6 => array(
+			'title' => 'Phase 6 — Quarm',
+			'points' => array(
+				potimeb_map_pt(223008, -401, -1106, 22, 'Quarm', 'boss', false),
+				potimeb_map_pt(223161, -579, -1119, 60, 'Quarm egg', 'boss', true),
+			),
+		),
+	);
+
+	return $data;
+}
+
+/**
+ * Curated spawn points for one phase (and optional P3 wave).
+ *
+ * @param int $phase 1–6
+ * @param int $wave 1–9 (Phase 3 only)
+ * @return array list of potimeb_map_pt rows
+ */
+function potimeb_map_points_for($phase, $wave = 1) {
+	$phase = (int)$phase;
+	$wave = (int)$wave;
+	$data = potimeb_map_spawns();
+	if (!isset($data[$phase])) {
+		return array();
+	}
+	if ($phase === 3) {
+		if ($wave < 1 || $wave > 9) {
+			$wave = 1;
+		}
+		return isset($data[3]['waves'][$wave]) ? $data[3]['waves'][$wave] : array();
+	}
+	return isset($data[$phase]['points']) ? $data[$phase]['points'] : array();
+}
+
+/**
+ * Convert curated potimeb map rows into Konva spawn points (urls + combat meta).
+ *
+ * @param array $raw_pts from potimeb_map_points_for
+ * @return array
+ */
+function potimeb_map_render_points($raw_pts) {
+	$out = array();
+	if (!function_exists('map_quest_spawn_point')) {
+		return $out;
+	}
+	foreach ((array)$raw_pts as $raw) {
+		if (!is_array($raw) || !isset($raw['x']) || !isset($raw['y'])) {
+			continue;
+		}
+		$nid = isset($raw['npc_id']) ? (int)$raw['npc_id'] : 0;
+		if ($nid <= 0) {
+			continue;
+		}
+		$role = isset($raw['role']) ? $raw['role'] : 'trash';
+		$kind = ($role === 'boss' || $role === 'named') ? 'focus' : 'cosspawn';
+		$opts = array(
+			'becomes_targetable' => !empty($raw['becomes_targetable']),
+		);
+		if (!empty($raw['label'])) {
+			$opts['label'] = $raw['label'];
+		}
+		$pt = map_quest_spawn_point(
+			$nid,
+			$raw['x'],
+			$raw['y'],
+			isset($raw['z']) ? $raw['z'] : 0,
+			'potimeb',
+			$kind,
+			true,
+			$opts
+		);
+		if ($pt) {
+			$out[] = $pt;
+		}
+	}
+	return $out;
 }
