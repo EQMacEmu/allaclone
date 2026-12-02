@@ -13,6 +13,8 @@ AllaClone serves quests from **MySQL tool tables**, like items and factions. Pag
 
 1. Ensure the schema exists (`includes/sql/quests.sql` is idempotent `CREATE TABLE IF NOT EXISTS`). The importer also applies it safely before loading. Legacy live `quest_items` tables that lack `npc_id` (old `PRIMARY KEY (item_id, npc, zone)`) are **not** altered in place: staging is created with the new schema, resolvable rows are copied with an explicit column list, and cutover uses `RENAME TABLE`. Rows whose NPC name cannot be resolved to an `npc_id` are omitted from staging and are discarded only after a successful swap.
 
+**Upgrading an existing database:** the importer also adds columns that older installs lack, in place, before staging: `quest_trade` (trade-effect columns and `effect_notes`), `quest_import_meta` (`encounter_count`, `edge_count`), and `quest_spawn` (`source_npc_id`, `event_kind`, `pathgrid`, and nullable `x`/`y`/`z`). The new tables (`quest_move_to`, `quest_npc_timer`, `quest_encounter`, `quest_encounter_member`, `quest_script_edge`) are created by the idempotent schema. No manual SQL is needed; a dry run (`--dry-run`) reports the planned writes without DDL. The import-safety suite (`quests/tests/run_import_safety_tests.php`) covers the legacy `quest_items` migration; it only runs against an `allaclone_test_*` database.
+
 2. Import from the EQEmu quest tree with the PHP CLI (needs the `mysqli` extension):
 
 ```bash
