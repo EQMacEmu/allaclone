@@ -414,6 +414,15 @@ assert_true(isset($cRoles[157011]) && $cRoles[157011] === 'rooted', 'Callers cav
 assert_true(!empty($callers['npc_content'][157006]['trades']), 'Callers town blargrot trade overlay');
 assert_true(!empty($callers['npc_content'][157011]['trades']), 'Callers cave contract-stop trade overlay');
 
+// Regression: the importer passes zone-relative paths (encounters/Callers.lua),
+// not fungusgrove/-prefixed ones. The overlay must still apply.
+$callersRel = parse_lua_file($fixtures . '/encounter_callers_farm.lua', 'encounters/Callers.lua');
+assert_true(isset($callersRel['manual_overlay']) && $callersRel['manual_overlay'] === 'fungusgrove_callers', 'Callers overlay applies to zone-relative encounters/Callers.lua');
+assert_true(!empty($callersRel['npc_content'][157006]['trades']) && !empty($callersRel['npc_content'][157011]['trades']), 'Callers overlay trades apply to zone-relative path');
+// Overlay must not leak onto an unrelated encounter script with the same basename pattern.
+$callersOther = parse_lua_file($fixtures . '/encounter_callers_farm.lua', 'fungusgrove/encounters/NotCallers.lua');
+assert_true(!isset($callersOther['manual_overlay']), 'Callers overlay does not apply to other encounter scripts');
+
 // Encounter ring control-flow (Husman-shaped)
 $ring = parse_lua_file($fixtures . '/encounter_ring_husman.lua', 'grimling/encounters/Husman.lua');
 assert_true($ring['encounter'] !== null && $ring['encounter']['encounter_key'] === 'Husman', 'Husman encounter key');

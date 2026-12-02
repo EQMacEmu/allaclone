@@ -83,6 +83,14 @@ function quest_npc_display_name($dbName) {
 	return function_exists('ReadableNpcName') ? ReadableNpcName($dbName) : str_replace('_', ' ', $dbName);
 }
 
+/**
+ * True when an NPC's DB name renders as nothing (e.g. "_", "#", "~").
+ * Such rows are hidden controller/invisible NPCs; a blank link is never useful.
+ */
+function quest_npc_name_is_blank($dbName) {
+	return trim(quest_npc_display_name((string)$dbName)) === '';
+}
+
 function quest_format_money($copper, $silver, $gold, $platinum) {
 	$parts = array();
 	if ($platinum > 0) $parts[] = $platinum . 'p';
@@ -1794,25 +1802,28 @@ function quest_print_npc_encounter_section($db, $npcId, $zoneShort) {
 		print "</p>";
 
 		// Sibling chips (skip pure wave_type)
-		$sib = mysqli_query($db, "SELECT m.npc_id, m.role FROM $tbquestencountermember m
+		$sib = mysqli_query($db, "SELECT m.npc_id, m.role, n.name AS npc_db_name FROM $tbquestencountermember m
+			LEFT JOIN npc_types n ON n.id = m.npc_id
 			WHERE m.encounter_id=$eid AND m.role NOT IN ('wave_type')
 			ORDER BY FIELD(m.role,'town','escort','rooted','partner','boss','governor','member'), m.npc_id
 			LIMIT 24");
-		if ($sib && mysqli_num_rows($sib) > 0) {
-			print "<p class='quest-encounter-siblings'>";
-			$chips = array();
-			while ($s = mysqli_fetch_assoc($sib)) {
-				$sid = (int)$s['npc_id'];
-				$label = quest_npc_link_html($sid, $root_url);
-				if ($s['role'] === 'governor') {
-					$label .= ' <span class="quest-npc-meta">(governor)</span>';
-				}
-				$chips[] = $label;
+		$chips = array();
+		while ($sib && ($s = mysqli_fetch_assoc($sib))) {
+			$sid = (int)$s['npc_id'];
+			// Hide controller rows whose DB name reads blank (e.g. "_").
+			if ($s['npc_db_name'] !== null && quest_npc_name_is_blank($s['npc_db_name'])) {
+				continue;
 			}
-			print implode(' · ', $chips);
-			print "</p>";
-			mysqli_free_result($sib);
-		} elseif ($sib) {
+			$label = quest_npc_link_html($sid, $root_url);
+			if ($s['role'] === 'governor') {
+				$label .= ' <span class="quest-npc-meta">(governor)</span>';
+			}
+			$chips[] = $label;
+		}
+		if (count($chips) > 0) {
+			print "<p class='quest-encounter-siblings'>" . implode(' · ', $chips) . "</p>";
+		}
+		if ($sib) {
 			mysqli_free_result($sib);
 		}
 

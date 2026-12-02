@@ -294,6 +294,10 @@ if ($rows == 0 && count($encounters) === 0 && !$hasDeathSection) {
 				continue;
 			}
 			$npcId = (int)$mr['npc_id'];
+			// Skip controller rows whose DB name reads blank (e.g. "_"); a blank link helps nobody.
+			if ($mr['npc_name'] && quest_npc_name_is_blank($mr['npc_name'])) {
+				continue;
+			}
 			$label = $mr['npc_name'] ? quest_npc_display_name($mr['npc_name']) : ('NPC ' . $npcId);
 			$hasPage = ($mr['npc_name'] !== null && $mr['npc_name'] !== '');
 			print "<li>";

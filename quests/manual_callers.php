@@ -57,7 +57,9 @@ function callers_overlay_trade(&$parsed, $npcId, $giveIds, $rewardIds, $exp, $no
  */
 function apply_fungusgrove_callers_manual_overlay(&$parsed, $rel) {
 	$norm = str_replace('\\', '/', $rel);
-	if (!preg_match('#(?:^|/)fungusgrove/encounters/Callers\.lua$#i', $norm)) {
+	// $rel is zone-relative when imported (encounters/Callers.lua); the fixture/test
+	// path may carry the zone prefix. Match the suffix so both resolve.
+	if (!preg_match('#(?:^|/)encounters/Callers\.lua$#i', $norm)) {
 		return false;
 	}
 	$script = $norm;
