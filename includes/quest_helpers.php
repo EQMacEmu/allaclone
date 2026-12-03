@@ -80,7 +80,8 @@ function quest_visibility_filter($npcIdColumn) {
 }
 
 function quest_npc_display_name($dbName) {
-	return function_exists('ReadableNpcName') ? ReadableNpcName($dbName) : str_replace('_', ' ', $dbName);
+	// DB names often end in "_", which becomes a trailing space; trim so names compare and dedupe cleanly.
+	return trim(function_exists('ReadableNpcName') ? ReadableNpcName($dbName) : str_replace('_', ' ', $dbName));
 }
 
 /**
@@ -496,6 +497,27 @@ function quest_death_spawn_table_ready($db) {
 	return $ready;
 }
 
+/**
+ * Comma list of linked NPCs for walkthrough steps. Several DB ids can share one display name
+ * (e.g. two spawn variants), so same-name entries collapse to "Name ×N".
+ */
+function quest_npc_link_list_html($npcIds, $rootUrl = null) {
+	$groups = array(); // lower(label) => array('html' => first link, 'n' => count)
+	foreach ($npcIds as $nid) {
+		$html = quest_npc_link_html((int)$nid, $rootUrl);
+		$key = strtolower(strip_tags($html));
+		if (!isset($groups[$key])) {
+			$groups[$key] = array('html' => $html, 'n' => 0);
+		}
+		$groups[$key]['n']++;
+	}
+	$out = array();
+	foreach ($groups as $g) {
+		$out[] = $g['html'] . ($g['n'] > 1 ? ' &times;' . $g['n'] : '');
+	}
+	return implode(', ', $out);
+}
+
 /** Linked NPC label for death-spawn lists. */
 function quest_npc_link_html($npcId, $rootUrl = null) {
 	global $root_url;
@@ -504,7 +526,7 @@ function quest_npc_link_html($npcId, $rootUrl = null) {
 	}
 	$npcId = (int)$npcId;
 	$name = GetFieldByQuery('name', "SELECT name FROM npc_types WHERE id=$npcId");
-	$label = $name ? ReadableNpcName($name) : ("NPC $npcId");
+	$label = $name ? trim(ReadableNpcName($name)) : ("NPC $npcId");
 	return '<a href="' . htmlspecialchars($rootUrl) . 'npc.php?id=' . $npcId . '">' . htmlspecialchars($label) . '</a>';
 }
 
@@ -1146,11 +1168,8 @@ function quest_synthesize_encounter_walkthrough($db, $encounterId) {
 		$steps[] = 'Follow the caller you started to its cave and keep it alive while it calls beasts';
 	} elseif (count($byRole['escort']) > 0) {
 		$names = array();
-		foreach ($byRole['escort'] as $nid) {
-			$names[] = quest_npc_link_html($nid, $root_url);
-		}
 		$dest = $isFarm ? 'the cave' : ('the camp' . (count($byRole['escort']) > 1 ? 's' : ''));
-		$steps[] = 'Escort ' . implode(', ', $names) . ' to ' . $dest . ' (keep them alive)';
+		$steps[] = 'Escort ' . quest_npc_link_list_html($byRole['escort'], $root_url) . ' to ' . $dest . ' (keep them alive)';
 	}
 
 	// Hold / rooted phase (exclude NPCs that only appear as start hand-in targets with no win)
@@ -1179,11 +1198,7 @@ function quest_synthesize_encounter_walkthrough($db, $encounterId) {
 	}
 	$holdIds = array_values(array_unique($holdIds));
 	if (count($holdIds) > 0 && !$isCallers) {
-		$names = array();
-		foreach ($holdIds as $nid) {
-			$names[] = quest_npc_link_html($nid, $root_url);
-		}
-		$steps[] = 'Hold the camp with ' . implode(', ', $names);
+		$steps[] = 'Hold the camp with ' . quest_npc_link_list_html($holdIds, $root_url);
 	}
 
 	// Waves + boss. Count matches the roster ("Timed wave NPCs"): wave_type members only.
@@ -2261,7 +2276,7 @@ function quest_print_npc_encounter_section($db, $npcId, $zoneShort) {
 			$chipRows[] = array(
 				'npc_id' => $sid,
 				'role' => $s['role'],
-				'label' => $s['npc_db_name'] ? ReadableNpcName($s['npc_db_name']) : ('NPC ' . $sid),
+				'label' => $s['npc_db_name'] ? trim(ReadableNpcName($s['npc_db_name'])) : ('NPC ' . $sid),
 			);
 		}
 		$chips = array();

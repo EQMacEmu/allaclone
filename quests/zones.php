@@ -302,7 +302,7 @@ if ($rows == 0 && count($encounters) === 0 && !$hasDeathSection) {
 				$wRow = array(
 					'npc_id' => $npcId,
 					'role' => 'wave_type',
-					'label' => $n ? ReadableNpcName($n) : ('NPC ' . $npcId),
+					'label' => $n ? trim(ReadableNpcName($n)) : ('NPC ' . $npcId),
 				);
 				if (isset($er['timer_targets'][$npcId])) {
 					$timedWave[] = $wRow;
