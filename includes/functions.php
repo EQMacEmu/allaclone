@@ -819,16 +819,8 @@ function CalcSpellEffectRange($spell, $n, $minlvl, $max_cap_lvl = 65) {
 	$min = CalcSpellEffectValue($formula, $base, $max_val, $minlvl, $spell_id);
 	$max = CalcSpellEffectValue($formula, $base, $max_val, $cap, $spell_id);
 
-	$maxlvl = $minlvl;
-	if ($min !== $max) {
-		$maxlvl = $cap;
-		for ($lvl = $minlvl; $lvl <= $cap; $lvl++) {
-			if (CalcSpellEffectValue($formula, $base, $max_val, $lvl, $spell_id) === $max) {
-				$maxlvl = $lvl;
-				break;
-			}
-		}
-	}
+	// Range labels always end at the max level (e.g. "to 33 (L65)"), matching the agreed Lucy-style cap.
+	$maxlvl = $cap;
 
 	return array(
 		'min' => $min,
