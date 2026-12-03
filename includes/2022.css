@@ -3576,13 +3576,51 @@ form.item-refine div .checkbox input:checked + span::after {
           flex: 0 1 50%;
   margin-right: 1.5rem;
 }
-.spell-information dd ol {
+.spell-information dd ol,
+.spell-information dd ul.spell-slot-list {
   list-style: none;
   padding-left: 0;
   margin-top: 0;
 }
-.spell-information dd ol a {
+.spell-information dd ol a,
+.spell-information dd ul.spell-slot-list a {
   padding: 0;
+}
+.spell-information dd .spell-slot-badge {
+  font-weight: bold;
+  margin-right: 0.35rem;
+}
+.spell-information .spell-stacking-nav {
+  display: inline-block;
+  margin-left: 1rem;
+  font-size: 0.95rem;
+  vertical-align: middle;
+}
+.spell-information .spell-stacking-empty {
+  text-align: center;
+  margin: 1.5rem 0;
+}
+.spell-information .spell-stacking-section {
+  margin: 1.5rem auto;
+  max-width: 900px;
+}
+.spell-information .spell-stacking-section h3 {
+  margin: 0 0 0.5rem;
+}
+.spell-information .spell-stacking-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-bottom: 1.5rem;
+}
+.spell-information .spell-stacking-table th,
+.spell-information .spell-stacking-table td {
+  padding: 0.35rem 0.6rem;
+  text-align: left;
+  border-bottom: 1px solid rgba(128, 128, 128, 0.25);
+}
+.spell-information .spell-stacking-table tr.current-spell {
+  font-weight: bold;
+  background: rgba(255, 230, 128, 0.25);
 }
 @media screen and (max-width: 760px) {
   .spell-information dd {

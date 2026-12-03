@@ -48,9 +48,8 @@ if (mysqli_num_rows($result)>0) {
     }
     print $row["name"];
     print ",".$row["mana"];
-    $duration=CalcBuffDuration($ServerMaxLevel,$row["buffdurationformula"],$row["buffduration"]);
-    if ($duration==0) { print ",Instant"; } 
-    else { print ",".translate_time($duration*6)." ($duration ticks)"; }
+    $minlvl=GetSpellMinLevel($row,$ServerMaxLevel);
+    print ",".FormatBuffDurationRange($row,$minlvl,$ServerMaxLevel,true);
     print ",".($row["cast_time"]/1000)." sec";
     print ",".$dbspelltargets[$row["targettype"]];
     print "\n";

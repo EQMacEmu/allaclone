@@ -40,13 +40,59 @@
 			margin-right: 1.5rem;
 		}
 
-		ol {
-			padding-left: 1rem;
+		ol,
+		ul.spell-slot-list {
+			list-style: none;
+			padding-left: 0;
 			margin-top: 0;
 
 			a {
 				padding: 0;
 			}
+		}
+
+		.spell-slot-badge {
+			font-weight: bold;
+			margin-right: 0.35rem;
+		}
+	}
+
+	.spell-stacking-nav {
+		display: inline-block;
+		margin-left: 1rem;
+		font-size: 0.95rem;
+		vertical-align: middle;
+	}
+
+	.spell-stacking-empty {
+		text-align: center;
+		margin: 1.5rem 0;
+	}
+
+	.spell-stacking-section {
+		margin: 1.5rem auto;
+		max-width: 900px;
+
+		h3 {
+			margin: 0 0 0.5rem;
+		}
+	}
+
+	.spell-stacking-table {
+		width: 100%;
+		border-collapse: collapse;
+		margin-bottom: 1.5rem;
+
+		th,
+		td {
+			padding: 0.35rem 0.6rem;
+			text-align: left;
+			border-bottom: 1px solid rgba(128, 128, 128, 0.25);
+		}
+
+		tr.current-spell {
+			font-weight: bold;
+			background: rgba(255, 230, 128, 0.25);
 		}
 	}
 

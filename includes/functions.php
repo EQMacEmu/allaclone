@@ -275,10 +275,10 @@ function getspell($id) {
 	return $s;
 }
 
-function OutputEffects() {
+function OutputEffects($overrideLevel = 0) {
 	global $spell;
 	for ($n = 1; $n <= 12; $n++) {
-		SpellDescription($spell, $n);
+		SpellDescription($spell, $n, false, $overrideLevel);
 	}
 }
 
@@ -534,83 +534,188 @@ function GetItemStatsString($name, $stat, $stat2, $stat2color) {
 	return $PrintString;
 }
 
-// spell_effects.cpp int Mob::CalcSpellEffectValue_formula(int formula, int base, int max, int caster_level, int16 spell_id)
-function CalcSpellEffectValue($form, $base, $max, $lvl = 65) {
-	// print " (base=$base form=$form max=$max, lvl=$lvl)";
-	$sign = 1;
+// spell_effects.cpp int Mob::CalcSpellEffectValue_formula(int formula, int base, int max, int caster_level, uint16 spell_id, int ticsremaining)
+function CalcSpellEffectValue($form, $base, $max, $lvl = 65, $spell_id = 0, $ticdif = 0) {
+	$form = (int)$form;
+	$base = (int)$base;
+	$max = (int)$max;
+	$lvl = (int)$lvl;
+	$spell_id = (int)$spell_id;
+	$ticdif = (int)$ticdif;
+
+	$updownsign = 1;
 	$ubase = abs($base);
 	$result = 0;
-	if (($max < $base) and ($max != 0)) {
-		$sign = -1;
+
+	if ($max < $base && $max != 0) {
+		$updownsign = -1;
 	}
+
 	switch ($form) {
 		case 0:
 		case 100:
 			$result = $ubase;
 			break;
 		case 101:
-			$result = $ubase + $sign * ($lvl / 2);
+			$result = $updownsign * ($ubase + intdiv($lvl, 2));
 			break;
 		case 102:
-			$result = $ubase + $sign * $lvl;
+			$result = $updownsign * ($ubase + $lvl);
 			break;
 		case 103:
-			$result = $ubase + $sign * $lvl * 2;
+			$result = $updownsign * ($ubase + ($lvl * 2));
 			break;
 		case 104:
-			$result = $ubase + $sign * $lvl * 3;
+			$result = $updownsign * ($ubase + ($lvl * 3));
 			break;
 		case 105:
+			$result = $updownsign * ($ubase + ($lvl * 4));
+			break;
 		case 107:
-			$result = $ubase + $sign * $lvl * 4;
+			$result = $updownsign * ($ubase - $ticdif);
 			break;
 		case 108:
-			$result = floor($ubase + $sign * $lvl / 3);
+			$result = $updownsign * ($ubase - (2 * $ticdif));
 			break;
 		case 109:
-			$result = floor($ubase + $sign * $lvl / 4);
+			$result = $updownsign * ($ubase + intdiv($lvl, 4));
 			break;
 		case 110:
-			$result = floor($ubase + $lvl / 5);
+			$result = $updownsign * ($ubase + intdiv($lvl, 6));
 			break;
 		case 111:
-			$result = $ubase + 5 * ($lvl - 16);
+			$result = $ubase;
+			if ($lvl > 16) {
+				$result = $updownsign * ($ubase + 6 * ($lvl - 16));
+			}
 			break;
 		case 112:
-			$result = $ubase + 8 * ($lvl - 24);
+			$result = $ubase;
+			if ($lvl > 24) {
+				$result = $updownsign * ($ubase + 8 * ($lvl - 24));
+			}
 			break;
 		case 113:
-			$result = $ubase + 12 * ($lvl - 34);
+			$result = $ubase;
+			if ($lvl > 34) {
+				$result = $updownsign * ($ubase + 10 * ($lvl - 34));
+			}
 			break;
 		case 114:
-			$result = $ubase + 15 * ($lvl - 44);
+			$result = $ubase;
+			if ($lvl > 44) {
+				$result = $updownsign * ($ubase + 15 * ($lvl - 44));
+			}
 			break;
 		case 115:
-			$result = $ubase + 15 * ($lvl - 54);
+			$result = $ubase;
+			if ($lvl > 15) {
+				$result += 7 * ($lvl - 15);
+			}
 			break;
 		case 116:
-			$result = floor($ubase + 8 * ($lvl - 24));
+			$result = $ubase;
+			if ($lvl > 24) {
+				$result += 10 * ($lvl - 24);
+			}
 			break;
 		case 117:
-			$result = $ubase + 11 * ($lvl - 34);
+			$result = $ubase;
+			if ($lvl > 34) {
+				$result += 13 * ($lvl - 34);
+			}
 			break;
 		case 118:
-			$result = $ubase + 17 * ($lvl - 44);
+			$result = $ubase;
+			if ($lvl > 44) {
+				$result += 20 * ($lvl - 44);
+			}
 			break;
 		case 119:
-			$result = floor($ubase + $lvl / 8);
+			$result = $ubase + intdiv($lvl, 8);
+			break;
+		case 120:
+			$result = $updownsign * ($ubase - (5 * $ticdif));
 			break;
 		case 121:
-			$result = floor($ubase + $lvl / 3);
+			$result = $ubase + intdiv($lvl, 3);
 			break;
-
+		case 122:
+			$result = $updownsign * ($ubase - (12 * $ticdif));
+			break;
+		case 123:
+			// Random value between abs(base) and max; callers handling ranges use base/max directly
+			$result = $ubase;
+			break;
+		case 124:
+			$result = $ubase;
+			if ($lvl > 50) {
+				$result += $updownsign * ($lvl - 50);
+			}
+			break;
+		case 125:
+			$result = $ubase;
+			if ($lvl > 50) {
+				$result += $updownsign * 2 * ($lvl - 50);
+			}
+			break;
+		case 126:
+			$result = $ubase;
+			if ($lvl > 50) {
+				$result += $updownsign * 3 * ($lvl - 50);
+			}
+			break;
+		case 127:
+			$result = $ubase;
+			if ($lvl > 50) {
+				$result += $updownsign * 4 * ($lvl - 50);
+			}
+			break;
+		case 128:
+			$result = $ubase;
+			if ($lvl > 50) {
+				$result += $updownsign * 5 * ($lvl - 50);
+			}
+			break;
+		case 129:
+			$result = $ubase;
+			if ($lvl > 50) {
+				$result += $updownsign * 10 * ($lvl - 50);
+			}
+			break;
+		case 130:
+			$result = $ubase;
+			if ($lvl > 50) {
+				$result += $updownsign * 15 * ($lvl - 50);
+			}
+			break;
+		case 131:
+			$result = $ubase;
+			if ($lvl > 50) {
+				$result += $updownsign * 20 * ($lvl - 50);
+			}
+			break;
+		case 150:
+			$result = $lvl > 50 ? 10 : ($lvl > 45 ? 5 + $lvl - 45 : ($lvl > 40 ? 5 : ($lvl > 34 ? 4 : 3)));
+			break;
 		default:
 			if ($form < 100) {
-				$result = $ubase + ($lvl * $form);
+				$effForm = ($spell_id === 2821) ? 10 : $form; // SPELL_HARM_TOUCH2
+				$result = $ubase + ($lvl * $effForm);
+				// Velious+ hardcoded Harm Touch damage bonus (SPELL_HARM_TOUCH, SPELL_HARM_TOUCH2, SPELL_IMP_HARM_TOUCH)
+				if (($spell_id === 88 || $spell_id === 2821 || $spell_id === 2774) && $lvl > 40) {
+					$htBonus = 20 * ($lvl - 40);
+					if ($htBonus > 400) {
+						$htBonus = 400;
+					}
+					$result += $htBonus;
+				}
 			}
-	} // end switch
+			break;
+	}
+
 	if ($max != 0) {
-		if ($sign == 1) {
+		if ($updownsign == 1) {
 			if ($result > $max) {
 				$result = $max;
 			}
@@ -620,65 +725,189 @@ function CalcSpellEffectValue($form, $base, $max, $lvl = 65) {
 			}
 		}
 	}
-	if (($base < 0) && ($result > 0)) {
+
+	if ($base < 0 && $result > 0) {
 		$result *= -1;
 	}
-	return $result;
+
+	return (int)$result;
 }
-function CalcBuffDuration($lvl, $form, $duration) { // spells.cpp, carefull, return value in ticks, not in seconds
-	//print " Duration lvl=$lvl, form=$form, duration=$duration ";
+
+// spells.cpp int CalcBuffDuration_formula(int level, int formula, int duration)
+// Returns duration in ticks (6 seconds per tick), or 0xFFFF for permanent buffs.
+function CalcBuffDuration($lvl, $form, $duration) {
+	$lvl = (int)$lvl;
+	$form = (int)$form;
+	$duration = (int)$duration;
+
+	if ($form >= 200) {
+		return $form;
+	}
+
 	switch ($form) {
 		case 0:
 			return 0;
-			break;
 		case 1:
-			$i = ceil($lvl / 2);
-			return ($i < $duration ? ($i < 1 ? 1 : $i) : $duration);
-			break;
+			$i = intdiv($lvl, 2);
+			return $i < $duration ? ($i < 1 ? 1 : $i) : $duration;
 		case 2:
-			$i = ceil($duration / 5 * 3);
-			return ($i < $duration ? ($i < 1 ? 1 : $i) : $duration);
-			break;
+			$i = ($lvl <= 1) ? 6 : (intdiv($lvl, 2) + 5);
+			return $i < $duration ? ($i < 1 ? 1 : $i) : $duration;
 		case 3:
 			$i = $lvl * 30;
-			return ($i < $duration ? ($i < 1 ? 1 : $i) : $duration);
-			break;
+			return $i < $duration ? ($i < 1 ? 1 : $i) : $duration;
 		case 4:
-			return $duration;
-			break;
+			$i = 50;
+			return $duration ? ($i < $duration ? $i : $duration) : $i;
 		case 5:
-			$i = $duration;
-			return ($i < 3 ? ($i < 1 ? 1 : $i) : 3);
-			break;
+			$i = 2;
+			return $duration ? ($i < $duration ? $i : $duration) : $i;
 		case 6:
-			$i = ceil($lvl / 2);
-			return ($i < $duration ? ($i < 1 ? 1 : $i) : $duration);
-			break;
+			$i = intdiv($lvl, 2) + 2;
+			return $duration ? ($i < $duration ? $i : $duration) : $i;
 		case 7:
 			$i = $lvl;
-			return ($i < $duration ? ($i < 1 ? 1 : $i) : $duration);
-			break;
+			return $duration ? ($i < $duration ? $i : $duration) : $i;
 		case 8:
 			$i = $lvl + 10;
-			return ($i < $duration ? ($i < 1 ? 1 : $i) : $duration);
-			break;
+			return $i < $duration ? ($i < 1 ? 1 : $i) : $duration;
 		case 9:
 			$i = $lvl * 2 + 10;
-			return ($i < $duration ? ($i < 1 ? 1 : $i) : $duration);
-			break;
+			return $i < $duration ? ($i < 1 ? 1 : $i) : $duration;
 		case 10:
 			$i = $lvl * 3 + 10;
-			return ($i < $duration ? ($i < 1 ? 1 : $i) : $duration);
-			break;
+			return $i < $duration ? ($i < 1 ? 1 : $i) : $duration;
 		case 11:
+			$i = $lvl * 30 + 90;
+			return $i < $duration ? ($i < 1 ? 1 : $i) : $duration;
 		case 12:
-			return $duration;
-			break;
+			$i = intdiv($lvl, 4);
+			$i = $i ? $i : 1;
+			return $duration ? ($i < $duration ? $i : $duration) : $i;
 		case 50:
-			return 72000;
-		case 3600:
-			return ($duration ? $duration : 3600);
+			return 0xFFFF;
+		default:
+			return 0;
 	}
+}
+
+// Returns the lowest valid class level (1..254) that can scribe the spell, or 1 if non-class spell.
+function GetSpellMinLevel($spell, $max_level = 65) {
+	$minlvl = 255;
+	for ($i = 1; $i <= 15; $i++) {
+		if (isset($spell["classes$i"])) {
+			$clvl = (int)$spell["classes$i"];
+			if ($clvl > 0 && $clvl < 255 && $clvl < $minlvl) {
+				$minlvl = $clvl;
+			}
+		}
+	}
+	if ($minlvl >= 255) {
+		return 1;
+	}
+	return $minlvl;
+}
+
+// Computes [min, max, minlvl, maxlvl] for spell slot $n, scanning for the lowest level that reaches $max.
+function CalcSpellEffectRange($spell, $n, $minlvl, $max_cap_lvl = 65) {
+	$formula = (int)$spell["formula$n"];
+	$base = (int)$spell["effect_base_value$n"];
+	$max_val = (int)$spell["max$n"];
+	$spell_id = isset($spell["id"]) ? (int)$spell["id"] : 0;
+
+	$cap = max($minlvl, (int)$max_cap_lvl);
+	$min = CalcSpellEffectValue($formula, $base, $max_val, $minlvl, $spell_id);
+	$max = CalcSpellEffectValue($formula, $base, $max_val, $cap, $spell_id);
+
+	$maxlvl = $minlvl;
+	if ($min !== $max) {
+		$maxlvl = $cap;
+		for ($lvl = $minlvl; $lvl <= $cap; $lvl++) {
+			if (CalcSpellEffectValue($formula, $base, $max_val, $lvl, $spell_id) === $max) {
+				$maxlvl = $lvl;
+				break;
+			}
+		}
+	}
+
+	return array(
+		'min' => $min,
+		'max' => $max,
+		'minlvl' => $minlvl,
+		'maxlvl' => $maxlvl
+	);
+}
+
+// Formats a single buff duration in ticks into Lucy-style human-readable text.
+function FormatDurationTicks($ticks) {
+	$ticks = (int)$ticks;
+	if ($ticks === 0) {
+		return 'Instant';
+	}
+	if ($ticks === 0xFFFF) {
+		return 'Permanent';
+	}
+	if ($ticks < 10) {
+		return $ticks === 1 ? '1 tick' : "$ticks ticks";
+	}
+	$sec = $ticks * 6;
+	if ($sec >= 3600) {
+		$hours = intdiv($sec, 3600);
+		$remSec = $sec % 3600;
+		$mins = intdiv($remSec, 60);
+		$out = ($hours === 1) ? '1 hour' : "$hours hours";
+		if ($mins > 0) {
+			$out .= ($mins === 1) ? ' 1 minute' : " $mins minutes";
+		}
+		return $out;
+	}
+	if ($sec % 60 === 0) {
+		$mins = intdiv($sec, 60);
+		return ($mins === 1) ? '1 minute' : "$mins minutes";
+	}
+	$mins = round($sec / 60, 1);
+	return "$mins minutes";
+}
+
+// Formats buff duration across the spell's scaling level range (e.g. "27 minutes @L9 to 36 minutes @L12").
+function FormatBuffDurationRange($spell, $minlvl, $max_cap_lvl = 65, $include_ticks = true) {
+	$form = (int)$spell['buffdurationformula'];
+	$dur = (int)$spell['buffduration'];
+	$cap = max($minlvl, (int)$max_cap_lvl);
+
+	$minTicks = CalcBuffDuration($minlvl, $form, $dur);
+	$maxTicks = CalcBuffDuration($cap, $form, $dur);
+
+	if ($minTicks === 0 && $maxTicks === 0) {
+		return 'Instant';
+	}
+	if ($minTicks === 0xFFFF || $maxTicks === 0xFFFF) {
+		return 'Permanent';
+	}
+
+	if ($minTicks === $maxTicks) {
+		$text = FormatDurationTicks($maxTicks);
+		if ($include_ticks && $maxTicks >= 10) {
+			$text .= " ({$maxTicks} ticks)";
+		}
+		return $text;
+	}
+
+	$capLvl = $cap;
+	for ($lvl = $minlvl; $lvl <= $cap; $lvl++) {
+		if (CalcBuffDuration($lvl, $form, $dur) === $maxTicks) {
+			$capLvl = $lvl;
+			break;
+		}
+	}
+
+	$minText = FormatDurationTicks($minTicks);
+	$maxText = FormatDurationTicks($maxTicks);
+	$out = "{$minText} @L{$minlvl} to {$maxText} @L{$capLvl}";
+	if ($include_ticks) {
+		$out .= " ({$minTicks}–{$maxTicks} ticks)";
+	}
+	return $out;
 }
 function SpecialAttacks($specialstr) {
 	global $specialattack;
@@ -1243,13 +1472,14 @@ function BuildItemStats($item, $show_name_icon) {
 		// Effect: 
 		if (($item["proceffect"] > 0) && ($item["proceffect"] != $item["worneffect"] && $item["worntype"] != 2)) {
 			$spellname = GetFieldByQuery("name", "SELECT name FROM $tbspells WHERE id=" . $item["proceffect"]);
-			$spellid = $item["proceffect"];
-			array_push($line, "Effect:", "<a href='spell.php?id=$spellid' data-spell-id='$spellid'>$spellname</a>", "(Combat)");
-
-			$proclevel = $item["proclevel"] ?: $item["proclevel2"];
+			$spellid = (int)$item["proceffect"];
+			$proclevel = (int)($item["proclevel"] ?: $item["proclevel2"]);
 			if (!$proclevel) {
 				$proclevel = 1;
 			}
+			$lvlQuery = $proclevel > 0 ? "&level=$proclevel" : "";
+			$lvlAttr = $proclevel > 0 ? " data-spell-level='$proclevel'" : "";
+			array_push($line, "Effect:", "<a href='spell.php?id=$spellid$lvlQuery' data-spell-id='$spellid'$lvlAttr>$spellname</a>", "(Combat)");
 			array_push($line, "(Lvl: " . $proclevel . ")");
 			$procrate = 100 + $item["procrate"];
 			array_push($line, "(Rate: $procrate%)");
@@ -1258,15 +1488,17 @@ function BuildItemStats($item, $show_name_icon) {
 		}
 
 		if (($item["worneffect"] > 0 || $item["proceffect"] > 0) && $item["worntype"] == 2) {
-			$effect = $item["worneffect"] ?: $item["proceffect"];
+			$effect = (int)($item["worneffect"] ?: $item["proceffect"]);
 			$spellname = GetFieldByQuery("name", "SELECT name FROM $tbspells WHERE id=" . $effect);
-			array_push($line, "Effect:", "<a href='spell.php?id=$effect' data-spell-id='$effect'>$spellname</a>", "(Worn)");
+			$wornlevel = (int)$item["wornlevel"];
+			$lvlQuery = $wornlevel > 0 ? "&level=$wornlevel" : "";
+			$lvlAttr = $wornlevel > 0 ? " data-spell-level='$wornlevel'" : "";
+			array_push($line, "Effect:", "<a href='spell.php?id=$effect$lvlQuery' data-spell-id='$effect'$lvlAttr>$spellname</a>", "(Worn)");
 			if ($item["worneffect"] == 998) {
-				$haste = (int) $item["wornlevel"];
-				$haste++;
+				$haste = $wornlevel + 1;
 				array_push($line, "(" . $haste . "%)");
 			} else {
-				array_push($line, "(Lvl: " . $item["wornlevel"]. ")");
+				array_push($line, "(Lvl: " . $wornlevel . ")");
 			}
 			$html_string .= implode(" ", $line) . "\n";
 			$line = array();
@@ -1275,8 +1507,11 @@ function BuildItemStats($item, $show_name_icon) {
 		// Focus Effect
 		if (($expansion >= 3) && ($item["focuseffect"] > 0) && ($item["focuseffect"] < 65535)) {
 			$spellname = GetFieldByQuery("name", "SELECT name FROM $tbspells WHERE id=" . $item["focuseffect"]);
-			$effect = $item["focuseffect"];
-			array_push($line, "Focus Effect:", "<a href='spell.php?id=$effect' data-spell-id='$effect'>$spellname</a>");
+			$effect = (int)$item["focuseffect"];
+			$focuslevel = isset($item["focuslevel"]) ? (int)$item["focuslevel"] : 0;
+			$lvlQuery = $focuslevel > 0 ? "&level=$focuslevel" : "";
+			$lvlAttr = $focuslevel > 0 ? " data-spell-level='$focuslevel'" : "";
+			array_push($line, "Focus Effect:", "<a href='spell.php?id=$effect$lvlQuery' data-spell-id='$effect'$lvlAttr>$spellname</a>");
 			$html_string .= implode(" ", $line) . "\n";
 			$line = array();
 		}
@@ -1286,8 +1521,11 @@ function BuildItemStats($item, $show_name_icon) {
 		// Effect: Identify (Casting Time: 4.0)
 		if (($item["clickeffect"] > 0) && ($item["clickeffect"] < 65535)) {
 			$spellname = GetFieldByQuery("name", "SELECT name FROM $tbspells WHERE id=" . $item["clickeffect"]);
-			$effect = $item["clickeffect"];
-			array_push($line, "Effect:", "<a href='spell.php?id=$effect' data-spell-id='$effect'>$spellname</a>");
+			$effect = (int)$item["clickeffect"];
+			$clicklevel = (int)$item["clicklevel"];
+			$lvlQuery = $clicklevel > 0 ? "&level=$clicklevel" : "";
+			$lvlAttr = $clicklevel > 0 ? " data-spell-level='$clicklevel'" : "";
+			array_push($line, "Effect:", "<a href='spell.php?id=$effect$lvlQuery' data-spell-id='$effect'$lvlAttr>$spellname</a>");
 
 			if ($item["clicktype"] == 4) {
 				array_push($line, "(Must Equip. Casting Time:");
