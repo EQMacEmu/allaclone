@@ -20,5 +20,10 @@ Validate
 - Hover/readout shows /loc order (Y, X).
 - If a zone file is missing, the interactive viewer is omitted; static
   maps/<short>.{jpg,gif,png} links on the zone page still work.
+- Marker legend under each map: yellow = spawn point, orange = quest-related
+  spawn, violet = encounter wave spawn point (hover/tap shows how many NPCs a
+  wave brings), cyan = nearby static spawns, dashed box = spawn area. Keyboard:
+  focus the map, arrows pan, +/- zoom, 0 resets. On touch screens tap "Tap to
+  move the map" first so one-finger swipes scroll the page by default.
 - Malformed lines are skipped by the viewer; a missing layer fetch leaves that
   layer empty without breaking the page.

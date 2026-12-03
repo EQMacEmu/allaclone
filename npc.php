@@ -487,7 +487,13 @@ if (mysqli_num_rows($result) > 0) {
 				print "</li>";
 			}
 		} else {
-			print "<p>This NPC has no spawn point.</p></ul>";
+			$scriptSpawned = false;
+			if (function_exists('quest_npc_encounters') && function_exists('quest_encounter_tables_ready') && quest_encounter_tables_ready($db)) {
+				$scriptSpawned = count(quest_npc_encounters($db, $id)) > 0;
+			}
+			print "<li>" . ($scriptSpawned
+				? "No fixed spawn point: a quest script creates this NPC (see the encounter section below)."
+				: "This NPC has no spawn point in this expansion.") . "</li>";
 		}
 		print "</ul>";
 	}

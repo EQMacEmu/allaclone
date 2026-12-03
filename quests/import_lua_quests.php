@@ -195,6 +195,7 @@ $QUEST_TABLES = array(
 	'quest_move_to',
 	'quest_npc_timer',
 	'quest_script_edge',
+	'quest_encounter_wave',
 	'quest_encounter_member',
 	'quest_encounter',
 	'quest_npc',
@@ -519,6 +520,11 @@ function seed_staging_from_live_except_zones($db, $zoneFilter) {
 			JOIN quest_encounter e ON e.id = m.encounter_id
 			WHERE LOWER(e.zone_short) NOT IN ($notIn)", "seed quest_encounter_member_stg");
 		sql_or_die($db, "INSERT INTO quest_script_edge_stg SELECT * FROM quest_script_edge WHERE LOWER(zone_short) NOT IN ($notIn)", "seed quest_script_edge_stg");
+		if (table_exists($db, 'quest_encounter_wave')) {
+			sql_or_die($db, "INSERT INTO quest_encounter_wave_stg SELECT w.* FROM quest_encounter_wave w
+				JOIN quest_encounter e ON e.id = w.encounter_id
+				WHERE LOWER(e.zone_short) NOT IN ($notIn)", "seed quest_encounter_wave_stg");
+		}
 	}
 	seed_quest_items_stg_from_live($db, $notIn);
 }
@@ -548,7 +554,7 @@ function live_meta_counts($db) {
 
 function staging_counts($db) {
 	$out = array();
-	foreach (array('quest_npc', 'quest_trade', 'quest_say_branch', 'quest_spawn', 'quest_death_spawn', 'quest_move_to', 'quest_npc_timer', 'quest_encounter', 'quest_script_edge', 'quest_items') as $t) {
+	foreach (array('quest_npc', 'quest_trade', 'quest_say_branch', 'quest_spawn', 'quest_death_spawn', 'quest_move_to', 'quest_npc_timer', 'quest_encounter', 'quest_script_edge', 'quest_encounter_wave', 'quest_items') as $t) {
 		if (!table_exists($db, $t . '_stg') && !table_exists($db, $t)) {
 			$out[$t] = 0;
 			continue;
@@ -714,6 +720,11 @@ function content_signature($npcRows, $spawnRows, $deathSpawnRows = array(), $enc
 	sort($ek);
 	$bits[] = 'encounters:' . implode(',', $ek);
 	$bits[] = 'edges:' . count($scriptEdgeRows);
+	$waveN = 0;
+	foreach ($encounterRows as $er) {
+		$waveN += isset($er['waves']) ? count($er['waves']) : 0;
+	}
+	$bits[] = 'waves:' . $waveN;
 	return substr(sha1(implode(';', $bits)), 0, 16);
 }
 
@@ -737,7 +748,7 @@ if ($zoneFilter && count($zones) === 0) {
 $stats = array(
 	'zones' => 0, 'npcs' => 0, 'trades' => 0, 'says' => 0, 'hits' => 0, 'reqs' => 0,
 	'skipped_items' => 0, 'spawns' => 0, 'death_spawns' => 0, 'skipped_bindings' => 0,
-	'encounters' => 0, 'script_edges' => 0, 'move_tos' => 0, 'npc_timers' => 0,
+	'encounters' => 0, 'script_edges' => 0, 'move_tos' => 0, 'npc_timers' => 0, 'waves' => 0,
 );
 
 $npcRows = array();
@@ -829,7 +840,16 @@ function collect_encounter_rows(&$encounterRows, &$scriptEdgeRows, &$npcRows, &$
 			'display_name' => $enc['display_name'],
 			'script_file' => $enc['script_file'],
 			'members' => array(), // npc_id => role
+			'waves' => array(),
 		);
+	}
+	if (!empty($parsed['encounter_waves']) && is_array($parsed['encounter_waves'])) {
+		foreach ($parsed['encounter_waves'] as $w) {
+			$wk = $w['kind'] . '|' . $w['timer_name'] . '|' . (isset($w['after_timer']) ? $w['after_timer'] : '') . '|'
+				. (isset($w['min_ms']) ? $w['min_ms'] : '') . '|' . (isset($w['max_ms']) ? $w['max_ms'] : '') . '|'
+				. (isset($w['count_min']) ? $w['count_min'] : '') . '|' . (isset($w['count_max']) ? $w['count_max'] : '');
+			$encounterRows[$ek]['waves'][$wk] = $w;
+		}
 	}
 	foreach ($parsed['encounter_members'] as $m) {
 		$npcId = (int)$m['npc_id'];
@@ -1355,6 +1375,24 @@ try {
 			sql_or_die($db, "INSERT INTO quest_encounter_member_stg (encounter_id,npc_id,role)
 				VALUES ($eid,$npcId,'$roleEsc')", "quest_encounter_member_stg");
 		}
+		$wo = 0;
+		foreach ($erow['waves'] as $w) {
+			$wo++;
+			$kind = sql_escape($db, substr($w['kind'], 0, 16));
+			$tn = sql_escape($db, substr($w['timer_name'], 0, 64));
+			$at = sql_escape($db, substr(isset($w['after_timer']) ? $w['after_timer'] : '', 0, 64));
+			$nullInt = function ($k) use ($w) {
+				return (isset($w[$k]) && $w[$k] !== null && $w[$k] !== '') ? (int)$w[$k] : 'NULL';
+			};
+			$note = sql_escape($db, substr(isset($w['note']) ? $w['note'] : '', 0, 255));
+			$src = sql_escape($db, substr(isset($w['source']) ? $w['source'] : 'lua', 0, 16));
+			$wsf = sql_escape($db, substr(isset($w['script_file']) ? $w['script_file'] : '', 0, 255));
+			$wln = isset($w['line_no']) ? (int)$w['line_no'] : 0;
+			sql_or_die($db, "INSERT INTO quest_encounter_wave_stg (encounter_id,ord,kind,timer_name,after_timer,min_ms,max_ms,count_min,count_max,pool_points,note,source,script_file,line_no)
+				VALUES ($eid,$wo,'$kind','$tn','$at'," . $nullInt('min_ms') . ',' . $nullInt('max_ms') . ',' . $nullInt('count_min') . ',' . $nullInt('count_max') . ',' . $nullInt('pool_points')
+				. ",'$note','$src','$wsf',$wln)", "quest_encounter_wave_stg");
+			$stats['waves']++;
+		}
 		$stats['encounters']++;
 	}
 	foreach ($scriptEdgeRows as $edge) {
@@ -1426,7 +1464,7 @@ try {
 	exit(1);
 }
 
-fwrite(STDOUT, "Done. zones={$stats['zones']} npcs={$stats['npcs']} trades={$stats['trades']} says={$stats['says']} faction_hits={$stats['hits']} faction_reqs={$stats['reqs']} quest_spawns={$stats['spawns']} death_spawns={$stats['death_spawns']} move_tos={$stats['move_tos']} npc_timers={$stats['npc_timers']} encounters={$stats['encounters']} script_edges={$stats['script_edges']} skipped_unknown_items={$stats['skipped_items']} skipped_bindings={$stats['skipped_bindings']} signature=$sig\n");
+fwrite(STDOUT, "Done. zones={$stats['zones']} npcs={$stats['npcs']} trades={$stats['trades']} says={$stats['says']} faction_hits={$stats['hits']} faction_reqs={$stats['reqs']} quest_spawns={$stats['spawns']} death_spawns={$stats['death_spawns']} move_tos={$stats['move_tos']} npc_timers={$stats['npc_timers']} encounters={$stats['encounters']} script_edges={$stats['script_edges']} encounter_waves={$stats['waves']} skipped_unknown_items={$stats['skipped_items']} skipped_bindings={$stats['skipped_bindings']} signature=$sig\n");
 print_unsupported_report($hintAgg);
 mysqli_close($db);
 exit(0);

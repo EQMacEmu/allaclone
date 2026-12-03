@@ -73,6 +73,7 @@ From each zone’s `*.lua` scripts:
 - **Trade→spawn:** turn-in branches record `spawn2`/`unique_spawn` even with `GetX` coords (null x/y/z, `source_npc_id` + `event_kind=trade`); UI notes **Spawns:** on quest/item pages.
 - **Sirran exception:** `quests/manual_sirran.php` adds timer / combat notes for `airplane/encounters/Sirran.lua` (death→spawn comes from generic extraction)
 - **PotimeB exception:** `quests/manual_potimeb.php` holds a structured `potimeb_guide_catalog()` (entry dials, P1–P6 spawn chains, HP events, Bertox/Rallos/Quarm stat ladders) plus richer phase / trial / shadow-loot NPC notes for `potimeb/encounters/Phase*.lua`. Full guide: `zone.php?name=potimeb#raid-guide`. Zone encounter cards hook the same catalog for “How it runs.” Structural signal/spawn edges still come from the encounter walker when present
+- **Wave cadence and size:** `lua_quest_wave_extract.php` reads `eq.set_timer` durations in spawn-driven timer handlers (literals, local int consts, `math.random(a,b)`, `+` / `*`, flat int-table lookups) and the number of NPCs a wave spawns (`GetRandoms(..., math.random(a,b))`, fixed top-level spawn count, numeric `for` loops, pool size) into `quest_encounter_wave` (kind `delay` / `interval` / `chain` / `size`). Min/max ranges are stored when the script randomises; anything unresolved stays NULL and is not shown. Irregular events use hand-written rows (`source='manual'`) from `manual_callers.php` (fungusgrove Callers) and `manual_waves.php` (greatdivide Ring10). Wave spawn points with literal coordinates are drawn violet on encounter maps, with a tooltip giving the per-wave count.
 - **Callers exception:** `quests/manual_callers.php` records fungusgrove blargrot→contract start / contract-return stop (GetID loops + table-driven contract ids); waves continue until stop or caller death
 - Literal `eq.spawn2` / `eq.unique_spawn` (and `quest::` equivalents) with numeric x/y/z into `quest_spawn` (file-wide scan); trade/say branches also keep dynamic-coord spawns with NULL coords
 - Trade-branch spawns also store `source_npc_id` / `event_kind=trade` so quest pages can list co-spawns (counts + coords, or “dynamic location”)
@@ -94,7 +95,7 @@ Dry-run and final import summaries report aggregated `unsupported_hints` (by kin
 - Variable / concatenated item ids
 - `eq.ChooseRandom` / `math.random` item slots (not recorded as guaranteed rewards; literal items with random coins may be kept with a partial hint)
 - Dynamic spawn coords (`GetX()` etc.) for `quest_spawn` map points (death edges still record the NPC link with NULL coords)
-- Dynamic `eq.move_to` / `:MoveTo` arguments and non-literal `eq.set_timer` durations (not invented)
+- Dynamic `eq.move_to` / `:MoveTo` arguments (not invented); `eq.set_timer` durations built from unknown variables and per-wave counts driven by variable tables (e.g. Vadrel `WAVES[wave]`) stay NULL unless a manual overlay supplies them
 - Handle `MoveTo` without a same-file `Ident = eq.spawn2(npcId,…)` assignment (e.g. MobByNpcTypeID locals) is not bound
 - DB `spawn2.pathgrid` / `grid_entries` still apply; scripted grids also live on `quest_spawn.pathgrid`
 - Helper death spawns beyond one call level, or helpers whose spawn NPC id cannot be bound from call args

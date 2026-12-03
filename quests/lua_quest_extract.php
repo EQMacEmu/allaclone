@@ -15,10 +15,11 @@
  */
 
 if (!defined('ALLACLONE_LUA_QUEST_EXTRACT')) {
-	define('ALLACLONE_LUA_QUEST_EXTRACT', '1.7.0');
+	define('ALLACLONE_LUA_QUEST_EXTRACT', '1.8.0');
 }
 
 require_once dirname(__FILE__) . '/lua_quest_encounter_extract.php';
+require_once dirname(__FILE__) . '/lua_quest_wave_extract.php';
 
 function normalize_npc_key($name) {
 	$s = strtolower(str_replace('_', ' ', $name));
@@ -2597,7 +2598,7 @@ function parse_lua_file($path, $rel) {
 function apply_manual_quest_overlays(&$parsed, $rel) {
 	static $loaded = false;
 	if (!$loaded) {
-		foreach (array('manual_sirran.php', 'manual_potimeb.php', 'manual_callers.php') as $file) {
+		foreach (array('manual_sirran.php', 'manual_potimeb.php', 'manual_callers.php', 'manual_waves.php') as $file) {
 			$manual = dirname(__FILE__) . '/' . $file;
 			if (is_file($manual)) {
 				require_once $manual;
@@ -2613,6 +2614,9 @@ function apply_manual_quest_overlays(&$parsed, $rel) {
 	}
 	if (function_exists('apply_fungusgrove_callers_manual_overlay')) {
 		apply_fungusgrove_callers_manual_overlay($parsed, $rel);
+	}
+	if (function_exists('apply_manual_wave_overlays')) {
+		apply_manual_wave_overlays($parsed, $rel);
 	}
 }
 
@@ -2645,6 +2649,7 @@ function parse_lua_text($raw, $rel) {
 		'encounter' => null,
 		'encounter_members' => array(),
 		'script_edges' => array(),
+		'encounter_waves' => array(),
 	);
 
 	$sayLocals = extract_lua_local_int_consts($raw);
@@ -2862,6 +2867,7 @@ function parse_lua_text($raw, $rel) {
 		);
 		$result['encounter_members'] = $encGraph['members'];
 		$result['script_edges'] = $encGraph['script_edges'];
+		$result['encounter_waves'] = extract_encounter_waves($raw, $rel);
 	}
 
 	apply_manual_quest_overlays($result, $rel);

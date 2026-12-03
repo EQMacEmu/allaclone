@@ -172,11 +172,16 @@ if ($aZone != '' && $searchName == '' && !$hasItemSearch && quest_encounter_tabl
 		if ($mres) {
 			mysqli_free_result($mres);
 		}
-		$edgeCnt = (int)GetFieldByQuery('c', "SELECT COUNT(*) AS c FROM $tbquestscriptedge WHERE encounter_id=$eid");
-		$er['edge_count'] = $edgeCnt;
-		$waveCnt = (int)GetFieldByQuery('c', "SELECT COUNT(DISTINCT to_npc_id) AS c FROM $tbquestscriptedge
-			WHERE encounter_id=$eid AND trigger_kind='timer' AND confidence IN ('table_field','choose_random')");
-		$er['wave_types'] = $waveCnt;
+		// NPCs a timer handler spawns (true "waves"); other wave_type members are death-chain / boss spawns.
+		$er['timer_targets'] = array();
+		$ttres = mysqli_query($db, "SELECT DISTINCT to_npc_id FROM $tbquestscriptedge
+			WHERE encounter_id=$eid AND trigger_kind='timer' AND edge_kind IN ('spawn2','unique_spawn') AND to_npc_id>0");
+		while ($ttres && ($tt = mysqli_fetch_assoc($ttres))) {
+			$er['timer_targets'][(int)$tt['to_npc_id']] = true;
+		}
+		if ($ttres) {
+			mysqli_free_result($ttres);
+		}
 		$encounters[] = $er;
 	}
 	if ($eres) {
@@ -218,23 +223,21 @@ if ($rows == 0 && count($encounters) === 0 && !$hasDeathSection) {
 		quest_print_zone_death_spawns($db, $aZone, $deathGroups);
 	}
 
+	if (count($encounters) >= 3) {
+		print "<p class='quest-note quest-encounter-jump'>Jump to: ";
+		$jumps = array();
+		foreach ($encounters as $jer) {
+			$jumps[] = "<a href='#encounter-" . (int)$jer['id'] . "'>" . htmlspecialchars($jer['display_name']) . "</a>";
+		}
+		print implode(' &middot; ', $jumps) . "</p>";
+	}
+
 	foreach ($encounters as $er) {
 		$eid = (int)$er['id'];
 		print "<div class='quest-encounter-section' id='encounter-$eid'>";
-		print "<h4>" . htmlspecialchars($er['display_name']) . "</h4>";
-		$meta = array();
-		if ((int)$er['edge_count'] > 0) {
-			$meta[] = (int)$er['edge_count'] . ' script edges';
-		}
-		if ((int)$er['wave_types'] > 0) {
-			$meta[] = (int)$er['wave_types'] . ' wave NPC types';
-		}
-		if (!empty($er['script_file'])) {
-			$meta[] = $er['script_file'];
-		}
-		if ($meta) {
-			print "<p class='quest-npc-meta'>" . htmlspecialchars(implode(' · ', $meta)) . "</p>";
-		}
+		// Script path stays available as a tooltip for maintainers; players do not need it inline.
+		print "<h4" . (!empty($er['script_file']) ? " title='" . htmlspecialchars($er['script_file'], ENT_QUOTES) . "'" : '') . ">"
+			. htmlspecialchars($er['display_name']) . "</h4>";
 		$nonWaveMembers = 0;
 		$waveTypeMembers = 0;
 		foreach ($er['members'] as $mrCheck) {
@@ -249,8 +252,9 @@ if ($rows == 0 && count($encounters) === 0 && !$hasDeathSection) {
 			print "<p class='quest-note'>Timed combat wave adds. Post-kill death→spawn events "
 				. "(for example flagging warders) are listed under <a href=\"#death-spawns\">Death spawn events</a>.</p>";
 		}
-		quest_print_encounter_walkthrough($db, $eid);
-		quest_print_encounter_death_location_spawns($db, $eid);
+		$printedSteps = quest_print_encounter_walkthrough($db, $eid);
+		$printedDeathLoc = quest_print_encounter_death_location_spawns($db, $eid);
+		$encHasMap = false;
 		if (!quest_zone_skip_auto_spawn_map($aZone) && map_txt_available($aZone)) {
 			$encMap = fetch_encounter_map_data($eid, $aZone);
 			$encHasMap = count($encMap['spawnPoints']) > 0
@@ -258,7 +262,7 @@ if ($rows == 0 && count($encounters) === 0 && !$hasDeathSection) {
 				|| count($encMap['roamBoxes']) > 0;
 			if ($encHasMap) {
 				print "<h5>Encounter map</h5>";
-				print "<p class='quest-note'>Scripted spawn points plus MoveTo / pathgrid routes when known; wave candidates without coords are omitted. Nearby NPCs (toggle) are other static DB spawns around these points.</p>";
+				print "<p class='quest-note'>Scripted spawn points plus MoveTo / pathgrid routes when known. Violet rings are wave spawn points (hover for how many NPCs a wave brings); NPCs whose script gives no coordinates are not drawn. Nearby NPCs (toggle) are other static DB spawns around these points.</p>";
 				$enc_exclude = array();
 				foreach ($encMap['spawnPoints'] as $ept) {
 					if (!empty($ept['npc_id'])) {
@@ -287,49 +291,91 @@ if ($rows == 0 && count($encounters) === 0 && !$hasDeathSection) {
 				);
 			}
 		}
-		print "<ul class='quest-npc-list quest-encounter-members'>";
-		$waveHidden = array();
+		// Roster: friendly role names, duplicates collapsed ("Caller Groo x3"), script controllers hidden.
+		$rosterRows = array();
+		$timedWave = array();
+		$otherSpawned = array();
 		foreach ($er['members'] as $mr) {
+			$npcId = (int)$mr['npc_id'];
 			if ($mr['role'] === 'wave_type') {
-				$waveHidden[] = $mr;
+				$n = GetFieldByQuery('name', "SELECT name FROM npc_types WHERE id=$npcId");
+				$wRow = array(
+					'npc_id' => $npcId,
+					'role' => 'wave_type',
+					'label' => $n ? ReadableNpcName($n) : ('NPC ' . $npcId),
+				);
+				if (isset($er['timer_targets'][$npcId])) {
+					$timedWave[] = $wRow;
+				} else {
+					$otherSpawned[] = $wRow;
+				}
 				continue;
 			}
-			$npcId = (int)$mr['npc_id'];
 			// Skip controller rows whose DB name reads blank (e.g. "_"); a blank link helps nobody.
 			if ($mr['npc_name'] && quest_npc_name_is_blank($mr['npc_name'])) {
 				continue;
 			}
-			$label = $mr['npc_name'] ? quest_npc_display_name($mr['npc_name']) : ('NPC ' . $npcId);
-			$hasPage = ($mr['npc_name'] !== null && $mr['npc_name'] !== '');
-			print "<li>";
-			if ($hasPage) {
-				print "<a href='{$root_url}quests/index.php?npc_id=$npcId&zone=" . urlencode($aZone) . "'>" . htmlspecialchars($label) . "</a>";
-			} else {
-				print "<a href='{$root_url}npc.php?id=$npcId'>" . htmlspecialchars($label) . "</a>";
+			// Script controllers (governor role) only matter when they carry quest text/turn-ins.
+			if ($mr['role'] === 'governor' && (int)$mr['trade_count'] === 0 && (int)$mr['say_count'] === 0) {
+				continue;
 			}
-			print " <span class='quest-npc-meta'>" . htmlspecialchars($mr['role']);
-			$bits = array();
-			if ((int)$mr['trade_count'] > 0) {
-				$bits[] = (int)$mr['trade_count'] . ' turn-in' . ((int)$mr['trade_count'] == 1 ? '' : 's');
-			}
-			if ((int)$mr['say_count'] > 0) {
-				$bits[] = (int)$mr['say_count'] . ' dialogue';
-			}
-			if ($bits) {
-				print ' · ' . implode(' · ', $bits);
-			}
-			print "</span></li>";
+			$rosterRows[] = array(
+				'npc_id' => $npcId,
+				'role' => $mr['role'],
+				'label' => $mr['npc_name'] ? quest_npc_display_name($mr['npc_name']) : ('NPC ' . $npcId),
+				'has_page' => ($mr['npc_name'] !== null && $mr['npc_name'] !== ''),
+				'trade_count' => (int)$mr['trade_count'],
+				'say_count' => (int)$mr['say_count'],
+			);
 		}
-		print "</ul>";
-		if (count($waveHidden) > 0) {
-			print "<details class='quest-wave-npcs'><summary>Wave NPCs (" . count($waveHidden) . ")</summary><ul class='quest-npc-list'>";
-			foreach ($waveHidden as $mr) {
-				$npcId = (int)$mr['npc_id'];
-				$n = GetFieldByQuery('name', "SELECT name FROM npc_types WHERE id=$npcId");
-				$label = $n ? ReadableNpcName($n) : ('NPC ' . $npcId);
-				print "<li><a href='{$root_url}npc.php?id=$npcId'>" . htmlspecialchars($label) . "</a></li>";
+		$rosterRows = quest_group_roster_rows($rosterRows);
+		if (count($rosterRows) > 0) {
+			print "<ul class='quest-npc-list quest-encounter-members'>";
+			foreach ($rosterRows as $rr) {
+				$npcId = (int)$rr['npc_id'];
+				print "<li>";
+				$idTitle = $rr['count'] > 1 ? (" title='NPC ids: " . htmlspecialchars(implode(', ', $rr['ids']), ENT_QUOTES) . "'") : '';
+				if ($rr['has_page']) {
+					print "<a$idTitle href='{$root_url}quests/index.php?npc_id=$npcId&zone=" . urlencode($aZone) . "'>" . htmlspecialchars($rr['label']) . "</a>";
+				} else {
+					print "<a$idTitle href='{$root_url}npc.php?id=$npcId'>" . htmlspecialchars($rr['label']) . "</a>";
+				}
+				if ($rr['count'] > 1) {
+					print " <span class='quest-npc-meta'>&times;" . (int)$rr['count'] . "</span>";
+				}
+				print " <span class='quest-npc-meta'>" . htmlspecialchars(quest_role_label($rr['role']));
+				$bits = array();
+				if ((int)$rr['trade_count'] > 0) {
+					$bits[] = (int)$rr['trade_count'] . ' turn-in' . ((int)$rr['trade_count'] == 1 ? '' : 's');
+				}
+				if ((int)$rr['say_count'] > 0) {
+					$bits[] = (int)$rr['say_count'] . ' dialogue';
+				}
+				if ($bits) {
+					print ' · ' . implode(' · ', $bits);
+				}
+				print "</span></li>";
+			}
+			print "</ul>";
+		}
+		foreach (array(
+			array($timedWave, 'Timed wave NPCs', 'Spawned repeatedly by the encounter timer.'),
+			array($otherSpawned, 'Other NPCs spawned during the fight', 'Bosses, named adds and death-spawn chain members.'),
+		) as $grp) {
+			if (count($grp[0]) === 0) {
+				continue;
+			}
+			$gRows = quest_group_roster_rows($grp[0]);
+			print "<details class='quest-wave-npcs'><summary>" . htmlspecialchars($grp[1]) . " (" . count($grp[0]) . ")</summary>"
+				. "<p class='quest-note'>" . htmlspecialchars($grp[2]) . "</p><ul class='quest-npc-list'>";
+			foreach ($gRows as $gr) {
+				print "<li><a href='{$root_url}npc.php?id=" . (int)$gr['npc_id'] . "'>" . htmlspecialchars($gr['label']) . "</a>"
+					. ($gr['count'] > 1 ? " <span class='quest-npc-meta'>&times;" . (int)$gr['count'] . "</span>" : '') . "</li>";
 			}
 			print "</ul></details>";
+		}
+		if (!$printedSteps && !$printedDeathLoc && !$encHasMap && count($rosterRows) === 0 && count($timedWave) + count($otherSpawned) > 0) {
+			print "<p class='quest-note'>Script-only mechanic: no player steps or map positions were extracted for this encounter.</p>";
 		}
 		print "</div>";
 	}

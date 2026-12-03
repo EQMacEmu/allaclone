@@ -95,7 +95,8 @@
       label: spawn.label || '',
       npc_id: spawn.npc_id ? Number(spawn.npc_id) : 0,
       url: spawn.url || '',
-      kind: spawn.kind || ''
+      kind: spawn.kind || '',
+      note: spawn.note || ''
     };
     if (spawn.dist != null && isFinite(Number(spawn.dist))) {
       out.dist = Number(spawn.dist);
@@ -502,6 +503,48 @@
     this.container.addEventListener('touchend', function (e) {
       if (e.touches.length < 2) self._pinchDist = 0;
     }, { passive: true });
+
+    // Keyboard: arrows pan, +/- zoom, 0 resets (container is focusable).
+    this.container.addEventListener('keydown', function (e) {
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+      var step = 60;
+      var handled = true;
+      switch (e.key) {
+        case 'ArrowLeft': self.stage.x(self.stage.x() + step); break;
+        case 'ArrowRight': self.stage.x(self.stage.x() - step); break;
+        case 'ArrowUp': self.stage.y(self.stage.y() + step); break;
+        case 'ArrowDown': self.stage.y(self.stage.y() - step); break;
+        case '+': case '=': self._zoomCenter(1.2); break;
+        case '-': case '_': self._zoomCenter(1 / 1.2); break;
+        case '0': self._fitView(); break;
+        default: handled = false;
+      }
+      if (!handled) return;
+      e.preventDefault();
+      self.stage.batchDraw();
+    });
+
+    // Touch: a one-finger swipe over a tall map would trap page scrolling, so on touch screens the
+    // map starts "locked" (page scrolls normally) and a tap on the overlay unlocks it.
+    var coarse = global.matchMedia && global.matchMedia('(pointer: coarse)').matches;
+    if (coarse) {
+      this.container.classList.add('map-touch-locked');
+      var gate = document.createElement('button');
+      gate.type = 'button';
+      gate.className = 'map-touch-gate';
+      gate.textContent = 'Tap to move the map';
+      gate.addEventListener('click', function () {
+        self.container.classList.remove('map-touch-locked');
+        self._setWheelActive(true);
+        if (gate.parentNode) gate.parentNode.removeChild(gate);
+      });
+      this.container.appendChild(gate);
+      document.addEventListener('touchstart', function (e) {
+        if (self.container.contains(e.target) || self.container.classList.contains('map-touch-locked')) return;
+        self.container.classList.add('map-touch-locked');
+        if (!gate.parentNode) self.container.appendChild(gate);
+      }, { passive: true });
+    }
 
     var resizeTimer = null;
     global.addEventListener('resize', function () {
@@ -972,6 +1015,7 @@
   AllacloneMap.prototype._setSelectedPoint = function (pt) {
     if (!pt) return;
     this.selectedPt = pt;
+    this._userPicked = true;
     if (pt.npc_id) this.activeNpcId = pt.npc_id;
     this.focusLabel = pt.label || (pt.npc_id ? ('NPC ' + pt.npc_id) : '—');
     this.focusUrl = pt.url || '';
@@ -995,11 +1039,20 @@
   };
 
   AllacloneMap.prototype._syncFocusLabelUi = function () {
-    var root = this._controlsRoot();
+    // The readout sits under the map (not in the toolbar) and stays hidden until a ring is picked,
+    // so tapping a ring on a phone shows what it is without needing hover.
+    var root = this.opts.selectionId ? document.getElementById(this.opts.selectionId) : null;
     if (!root) return;
+    root.hidden = !this._userPicked;
     var lab = root.querySelector('[data-map-control="focus-label"]');
+    var note = root.querySelector('[data-map-control="focus-note"]');
     var open = root.querySelector('[data-map-control="focus-open"]');
     if (lab) lab.textContent = this.focusLabel || (this.activeNpcId ? ('NPC ' + this.activeNpcId) : '—');
+    if (note) {
+      var n = this.selectedPt && this.selectedPt.note ? this.selectedPt.note : '';
+      note.textContent = n;
+      note.style.display = n ? '' : 'none';
+    }
     if (open) {
       if (this.focusUrl) {
         open.href = this.focusUrl;
@@ -1755,7 +1808,8 @@
     var tip = new Konva.Text({
       x: pt.x + 18,
       y: pt.y - 22,
-      text: name,
+      text: pt.note ? (name + '\n' + pt.note) : name,
+      width: pt.note ? 280 : undefined,
       fontSize: 13,
       fontStyle: 'bold',
       fill: '#6b0000',
@@ -1782,6 +1836,11 @@
     }
     var linked = !selected && sel && isAssistLinked(sel, pt);
     var isCos = pt.kind === 'cosspawn';
+    var isWave = pt.kind === 'wave';
+    if (isWave && !selected) {
+      // Wave points: violet rings so they read differently from fixed (yellow) and quest-spawned (orange) NPCs.
+      return { fill: '#d8c8ff', stroke: '#6d28d9', strokeWidth: linked ? 5 : 3, linked: !!linked, selected: false };
+    }
     if (selected) {
       return { fill: '#ffe08a', stroke: '#c00000', strokeWidth: 5, linked: false, selected: true };
     }
@@ -1924,8 +1983,28 @@
     }
     if (!configs.length) return;
     global.AllacloneMapInstances = [];
+    // Pages can hold many encounter maps; each one fetches several map files, so build a map
+    // only when it is near the viewport.
+    var lazy = typeof global.IntersectionObserver === 'function' && configs.length > 1;
+    var observer = lazy ? new global.IntersectionObserver(function (entries) {
+      for (var e = 0; e < entries.length; e++) {
+        if (!entries[e].isIntersecting) continue;
+        var idx = Number(entries[e].target.getAttribute('data-map-lazy-index'));
+        observer.unobserve(entries[e].target);
+        if (!global.AllacloneMapInstances[idx]) {
+          global.AllacloneMapInstances[idx] = new AllacloneMap(configs[idx]);
+          if (idx === 0) global.AllacloneMapInstance = global.AllacloneMapInstances[0];
+        }
+      }
+    }, { rootMargin: '400px 0px' }) : null;
     for (var i = 0; i < configs.length; i++) {
-      global.AllacloneMapInstances.push(new AllacloneMap(configs[i]));
+      var host = lazy ? document.getElementById(configs[i].containerId) : null;
+      if (host) {
+        host.setAttribute('data-map-lazy-index', String(i));
+        observer.observe(host);
+      } else {
+        global.AllacloneMapInstances[i] = new AllacloneMap(configs[i]);
+      }
     }
     global.AllacloneMapInstance = global.AllacloneMapInstances[0];
   }

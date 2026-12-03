@@ -136,6 +136,33 @@ function apply_fungusgrove_callers_manual_overlay(&$parsed, $rel) {
 		);
 	}
 
+	// Wave cadence + size (CaveCallerTimer / SpawnWave). The generic timer pass cannot
+	// follow the per-ID timers[] table or the 5-wave / rest cycle, so record it here.
+	$mk = function ($kind, $min, $max, $note, $extra = array()) use ($script) {
+		return array_merge(array(
+			'kind' => $kind,
+			'timer_name' => 'startwave',
+			'after_timer' => '',
+			'min_ms' => $min,
+			'max_ms' => $max,
+			'count_min' => null,
+			'count_max' => null,
+			'pool_points' => null,
+			'note' => $note,
+			'source' => 'manual',
+			'script_file' => $script,
+			'line_no' => 0,
+		), $extra);
+	};
+	$parsed['encounter_waves'] = array(
+		$mk('delay', 60000, 60000, 'First wave 1:00 after the caller reaches the cave'),
+		$mk('interval', 118000, 180000, 'Waves 1-5: every 3:00 with a Bottle, 2:30 with a Jug, 1:58 with a Keg'),
+		$mk('interval', 375000, 375000, 'Then a 6:15 rest (no spawns) before the 5-wave cycle repeats'),
+		$mk('size', null, null, 'First spawn: 5% a named beast; others are fungusbeasts, fungusfiends, healers or priests (cleric/shaman weighted)', array(
+			'count_min' => 3, 'count_max' => 3, 'pool_points' => 6,
+		)),
+	);
+
 	$parsed['manual_overlay'] = 'fungusgrove_callers';
 	return true;
 }

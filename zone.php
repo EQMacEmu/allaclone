@@ -104,6 +104,7 @@ if ($mode == "npcs") {
 					}
 					print "</select></label>";
 				}
+				print "<noscript> <button type='submit'>Show</button></noscript>";
 				print "</form>";
 				$mapRaw = potimeb_map_points_for($potimePhase, $potimeWave);
 				$spawn_pts = potimeb_map_render_points($mapRaw);
@@ -115,12 +116,12 @@ if ($mode == "npcs") {
 				render_interactive_map($name, $spawn_pts, array(), array(), $fit, $map_opts);
 				$caption = isset($phaseTitles[$potimePhase]) ? $phaseTitles[$potimePhase] : ('Phase ' . $potimePhase);
 				if ($potimePhase === 3) {
-					$caption .= ' — wave ' . $potimeWave;
+					$caption .= ' ? wave ' . $potimeWave;
 				}
 				print "<p class='quest-note'>Showing literal spawn pads for <strong>" . html_attr($caption)
 					. "</strong> (from encounter Lua). RNG / GetX pops omitted. Bosses that unlock via script are plotted even if they start nontargetable.</p>";
 			} else {
-				$spawn_pts = fetch_zone_succor_spawn($zone);
+		$spawn_pts = fetch_zone_succor_spawn($zone);
 				$map_opts = map_with_nearby_options($name, $spawn_pts, array(), array());
 				render_interactive_map($name, $spawn_pts, array(), array(), 'zone', $map_opts);
 			}
@@ -167,7 +168,7 @@ if ($mode == "npcs") {
 	if ($HideInvisibleMen == TRUE) {
 		$query .= " AND $tbnpctypes.race!=127 AND $tbnpctypes.race!=240";
 	}
-	// potimea is dial/controller only — hide nontargetable bodytypes from the bestiary.
+	// potimea is dial/controller only ? hide nontargetable bodytypes from the bestiary.
 	if ($name === 'potimea') {
 		$query .= " AND $tbnpctypes.bodytype NOT IN (11, 60)";
 	}
@@ -191,29 +192,29 @@ if ($mode == "npcs") {
 
 		$RowClass = "lr";
 		foreach ($bestiaryRows as $row) {
-			$nospawn = "";
-			if (!HasSpawnTable($row["id"])) {
-				$nospawn = "***";
-			}
-			print "<tr class='" . $RowClass . "'>";
-			print "<td><a href=npc.php?id=" . $row["id"] . ">$nospawn" . ReadableNpcName($row["name"]) . "</a>";
+				$nospawn = "";
+				if (!HasSpawnTable($row["id"])) {
+					$nospawn = "***";
+				}
+				print "<tr class='" . $RowClass . "'>";
+				print "<td><a href=npc.php?id=" . $row["id"] . ">$nospawn" . ReadableNpcName($row["name"]) . "</a>";
 
-			if ($row['maxlevel'] == 0) {
-				$MaxLevel = $row['level'];
-			} else {
-				$MaxLevel = $row['maxlevel'];
-			}
+				if ($row['maxlevel'] == 0) {
+					$MaxLevel = $row['level'];
+				} else {
+					$MaxLevel = $row['maxlevel'];
+				}
 
-			print "</td><td align=left>" . $row["level"] . " - " . $MaxLevel . " </td>";
-			print "<td align=left>" . $dbiracenames[$row["race"]] . "</td>";
-			print "<td align=left>" . NpcTypeFromName($row["name"]) . "</td></tr>";
+				print "</td><td align=left>" . $row["level"] . " - " . $MaxLevel . " </td>";
+				print "<td align=left>" . $dbiracenames[$row["race"]] . "</td>";
+				print "<td align=left>" . NpcTypeFromName($row["name"]) . "</td></tr>";
 
-			if ($RowClass == "lr") {
-				$RowClass = "dr";
-			} else {
-				$RowClass = "lr";
+				if ($RowClass == "lr") {
+					$RowClass = "dr";
+				} else {
+					$RowClass = "lr";
+				}
 			}
-		}
 		print "</table>";
 	} elseif ($name === 'potimea') {
 		print "<h2>Bestiary</h2><p class='quest-note'>No targetable NPCs (entry/controller zone).</p>";
@@ -448,6 +449,31 @@ if ($DisplayTaskInfo == TRUE) {
 }
 if ($AllowQuestsNPC == TRUE) {
 	print "<li><a href='" . html_attr($root_url . "quests/zones.php?aZone=" . $name_q) . "'>" . $zone_label . " Quest NPCs</a>";
+	// Direct links to scripted encounters (events, raids, waves) so they are findable from the zone page.
+	include_once($includes_dir . 'quest_helpers.php');
+	if (function_exists('quest_encounter_tables_ready') && quest_encounter_tables_ready($db)) {
+		global $tbquestencounter;
+		$zEncRes = mysqli_query($db, "SELECT id, display_name FROM $tbquestencounter
+			WHERE zone_short='" . addslashes($name) . "' ORDER BY display_name, encounter_key");
+		$zEnc = array();
+		while ($zEncRes && ($ze = mysqli_fetch_assoc($zEncRes))) {
+			$zEnc[] = $ze;
+		}
+		if ($zEncRes) {
+			mysqli_free_result($zEncRes);
+		}
+		if (count($zEnc) > 0) {
+			print "<li>Encounters in this zone<ul>";
+			foreach (array_slice($zEnc, 0, 10) as $ze) {
+				print "<li><a href='" . html_attr($root_url . "quests/zones.php?aZone=" . $name_q . "#encounter-" . (int)$ze['id']) . "'>"
+					. html_attr($ze['display_name']) . "</a></li>";
+			}
+			if (count($zEnc) > 10) {
+				print "<li><a href='" . html_attr($root_url . "quests/zones.php?aZone=" . $name_q) . "'>All " . count($zEnc) . " encounters&hellip;</a></li>";
+			}
+			print "</ul></li>";
+		}
+	}
 	if ($name === 'potimeb') {
 		print "<li><a href='" . $self . "?name=potimeb#raid-guide'>Plane of Time B raid guide</a>";
 	} elseif ($name === 'potimea') {

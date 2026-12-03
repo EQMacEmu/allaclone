@@ -25,7 +25,7 @@ function assert_true($cond, $msg) {
 	}
 }
 
-assert_true(ALLACLONE_LUA_QUEST_EXTRACT === '1.7.0', 'extractor version 1.7.0');
+assert_true(ALLACLONE_LUA_QUEST_EXTRACT === '1.8.0', 'extractor version 1.8.0');
 
 // Comment filtering must retain string contents and source locations.
 $commentRaw = file_get_contents($fixtures . '/comments.lua');
@@ -736,6 +736,47 @@ assert_true(array_sum($custDeathLoc) === 3, 'Custodian death: 3 (0,0) sentinels 
 assert_true(isset($custDeathLoc[211074]) && $custDeathLoc[211074] === 1 && isset($custDeathLoc[211118]) && $custDeathLoc[211118] === 2, 'sentinels: 1 CRAZED1 + 2 separate CRAZED2 rows (not merged)');
 assert_true(count(array_filter($custSpawns, function ($e) { return $e['x'] === null; })) === 3, 'death_location sentinels keep null coords (no map points)');
 
+// Wave cadence + per-wave size (set_timer durations, math.random ranges, GetRandoms count)
+$waveLocals = array('WAVE_GAP' => 120000);
+$waveArrays = array('WAVE_TIMES' => array(60000, 90000, 120000));
+$e1 = wave_eval_int_expr('100000 + math.random(1, 10) * 1000', $waveLocals, $waveArrays);
+assert_true($e1 !== null && $e1['min'] === 101000 && $e1['max'] === 110000, 'wave expr: base + math.random(a,b)*k → 1:41-1:50');
+$e2 = wave_eval_int_expr('70000 + math.random(10000)', $waveLocals, $waveArrays);
+assert_true($e2 !== null && $e2['min'] === 70001 && $e2['max'] === 80000, 'wave expr: base + math.random(n) → range');
+$e3 = wave_eval_int_expr('WAVE_GAP', $waveLocals, $waveArrays);
+assert_true($e3 !== null && $e3['min'] === 120000 && $e3['max'] === 120000, 'wave expr: local const resolves');
+$e4 = wave_eval_int_expr('WAVE_TIMES[wave]', $waveLocals, $waveArrays);
+assert_true($e4 !== null && $e4['min'] === 60000 && $e4['max'] === 120000, 'wave expr: flat int table → min/max over stages');
+assert_true(wave_eval_int_expr('timers[e.self:GetID()] or BOTTLE_TIMER', $waveLocals, $waveArrays) === null, 'wave expr: runtime-indexed fallback stays unresolved');
+assert_true(wave_eval_int_expr('UNKNOWN_CONST + 5', $waveLocals, $waveArrays) === null, 'wave expr: unknown identifier not invented');
+
+$waveEnc = parse_lua_file($fixtures . '/encounter_wave_cadence.lua', 'grimling/encounters/WaveCadence.lua');
+$wRows = $waveEnc['encounter_waves'];
+$wByKey = array();
+foreach ($wRows as $w) {
+	$wByKey[$w['kind'] . ':' . $w['timer_name']] = $w;
+}
+assert_true(isset($wByKey['delay:start']) && $wByKey['delay:start']['min_ms'] === 30000, 'wave cadence: first wave delay 30s on "start"');
+assert_true(isset($wByKey['chain:wave']) && $wByKey['chain:wave']['after_timer'] === 'start' && $wByKey['chain:wave']['min_ms'] === 101000 && $wByKey['chain:wave']['max_ms'] === 110000, 'wave cadence: "wave" armed after "start" every 1:41-1:50');
+assert_true(isset($wByKey['interval:reinforce']) && $wByKey['interval:reinforce']['min_ms'] === 120000, 'wave cadence: constant-driven self re-arming timer');
+assert_true(isset($wByKey['size:start']) && (int)$wByKey['size:start']['count_min'] === 2 && (int)$wByKey['size:start']['count_max'] === 5, 'wave size: GetRandoms(#SPAWNS, math.random(2,5)) → 2-5');
+assert_true(isset($wByKey['size:start']) && (int)$wByKey['size:start']['pool_points'] === 3, 'wave size: SPAWNS pool of 3 points');
+assert_true(isset($wByKey['size:start']) && strpos($wByKey['size:start']['note'], '5%') !== false, 'wave size: ~5% officer swap noted');
+assert_true(!isset($wByKey['delay:Sentry']) && !isset($wByKey['delay:depop']), 'wave cadence ignores non-wave timers');
+
+// Callers overlay carries the scripted 5-wave / rest cycle and per-wave size.
+$cWaves = isset($callers['encounter_waves']) ? $callers['encounter_waves'] : array();
+$cSizes = array_values(array_filter($cWaves, function ($w) { return $w['kind'] === 'size'; }));
+assert_true(count($cSizes) === 1 && (int)$cSizes[0]['count_min'] === 3 && (int)$cSizes[0]['pool_points'] === 6 && $cSizes[0]['source'] === 'manual', 'Callers overlay: 3 NPCs per wave from 6 cave spots');
+$cInts = array_values(array_filter($cWaves, function ($w) { return $w['kind'] === 'interval'; }));
+assert_true(count($cInts) === 2 && $cInts[0]['min_ms'] === 118000 && $cInts[0]['max_ms'] === 180000 && $cInts[1]['min_ms'] === 375000, 'Callers overlay: bottle/jug/keg gap and 6:15 rest');
+
+// Ring10 overlay (scripted per-wave delays); not applied to other scripts.
+$ring10 = parse_lua_text(file_get_contents($fixtures . '/encounter_callers_farm.lua'), 'encounters/Ring10.lua');
+assert_true(count($ring10['encounter_waves']) === 8 && $ring10['encounter_waves'][0]['kind'] === 'delay' && $ring10['encounter_waves'][0]['min_ms'] === 125000, 'Ring10 overlay: 19-wave schedule rows');
+$notRing10 = parse_lua_text(file_get_contents($fixtures . '/encounter_callers_farm.lua'), 'encounters/NotRing10.lua');
+assert_true(count($notRing10['encounter_waves']) !== 8, 'Ring10 overlay does not apply to other scripts');
+
 fwrite(STDOUT, "\nLimitations (by design):\n");
 fwrite(STDOUT, "- Multiline check_turn_in / count_handed_item tables are not extracted.\n");
 fwrite(STDOUT, "- Variable item ids and ChooseRandom/math.random item rewards are not invented.\n");
@@ -744,11 +785,11 @@ fwrite(STDOUT, "- Helper death spawns beyond one call level unsupported; resolva
 fwrite(STDOUT, "- Nested wave/MOBS table registrations unsupported (flat ipairs local-int-array still expands).\n");
 fwrite(STDOUT, "- Loop NPC ids only expand for for _, id in ipairs(local_int_array).\n");
 fwrite(STDOUT, "- GetX() dynamic spawn coords stay null (edges still recorded).\n");
-fwrite(STDOUT, "- Encounter signal/timer/waypoint edges → quest_script_edge; wave tables are candidates.\n");
+fwrite(STDOUT, "- Encounter signal/timer/waypoint edges → quest_script_edge; wave tables are candidates; timer cadence and per-wave size are stored in quest_encounter_wave when literal (else NULL).\n");
 fwrite(STDOUT, "- Opaque phase/victory gates and math.random wave picks are not invented; potime prose overlays may remain.\n");
 fwrite(STDOUT, "- ipairs loop register_npc_event NPC ids without literal/const 3rd arg are unresolved.\n");
 fwrite(STDOUT, "- count_handed_item multi-id arrays are listed as Give items (OR vs AND approximate).\n");
-fwrite(STDOUT, "- Dynamic move_to/MoveTo args and non-literal set_timer durations are skipped.\n");
+fwrite(STDOUT, "- Dynamic move_to/MoveTo args are skipped; set_timer durations built from unknown variables, and per-wave counts from variable-driven tables, stay NULL (see manual_waves.php / manual_callers.php overlays).\n");
 fwrite(STDOUT, "- Handle MoveTo requires Ident = eq.spawn2(npcId,…) in the same file; DB pathgrids from spawn2 2nd arg are stored on quest_spawn.pathgrid.\n");
 fwrite(STDOUT, "\n$pass passed, $fail failed\n");
 exit($fail > 0 ? 1 : 0);

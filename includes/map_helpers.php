@@ -154,9 +154,12 @@ if (!function_exists('map_sanitize_spawn_point')) {
 		}
 		if (!empty($pt['kind'])) {
 			$kind = (string)$pt['kind'];
-			if ($kind === 'focus' || $kind === 'nearby' || $kind === 'cosspawn') {
+			if ($kind === 'focus' || $kind === 'nearby' || $kind === 'cosspawn' || $kind === 'wave') {
 				$entry['kind'] = $kind;
 			}
+		}
+		if (!empty($pt['note'])) {
+			$entry['note'] = (string)$pt['note'];
 		}
 		if (isset($pt['dist']) && is_numeric($pt['dist'])) {
 			$entry['dist'] = (float)$pt['dist'];
@@ -669,6 +672,7 @@ if (!function_exists('render_interactive_map')) {
 		$config = array(
 			'containerId' => $container_id,
 			'controlsId' => $controls_id,
+			'selectionId' => 'map-selection' . $suffix,
 			'mapBaseUrl' => $map_txt_url,
 			'layerFiles' => $layers,
 			'spawnPoints' => $safe_points,
@@ -702,8 +706,6 @@ if (!function_exists('render_interactive_map')) {
 		}
 		if ($has_nearby) {
 			echo "<button type='button' class='map-nearby-toggle' data-map-control='nearby' aria-pressed='true'>Hide nearby</button>\n";
-			echo "<span class='map-nearby-focus-inline'>Selected: <strong data-map-control='focus-label'>…</strong> ";
-			echo "<a data-map-control='focus-open' href='#'>Open NPC</a></span>\n";
 		}
 		echo "<label data-map-control-wrap='z-floor' class='map-z-floor' hidden>Floor ";
 		echo "<button type='button' data-map-control='z-prev' title='Previous floor'>&lt;</button> ";
@@ -731,7 +733,7 @@ if (!function_exists('render_interactive_map')) {
 		}
 		if ($has_nearby) {
 			echo "<label class='map-nearby-range' title='XY distance from page spawn (static DB spawn points)'>";
-			echo "Nearby dist <input type='range' min='" . (int)$nearby_min . "' max='" . (int)$nearby_max
+			echo "Nearby radius <input type='range' min='" . (int)$nearby_min . "' max='" . (int)$nearby_max
 				. "' step='5' value='" . (int)$nearby_default . "' data-map-control='nearby-range'>";
 			echo " <span data-map-control='nearby-range-value'>" . (int)$nearby_default . "</span>";
 			echo " <span class='map-nearby-range-count' data-map-control='nearby-range-count'></span></label>\n";
@@ -760,22 +762,87 @@ if (!function_exists('render_interactive_map')) {
 		echo "</details>\n";
 
 		echo "</div>\n";
-		echo "<div id='" . htmlspecialchars($container_id, ENT_QUOTES) . "' class='konva-container' role='img' aria-label='Zone map' tabindex='0'></div>\n";
-		$hint = 'Drag to pan. Use +/−, pinch, or click the map then scroll to zoom (Ctrl+scroll also works). The readout shows /loc coordinates (Y, X).';
-		$hint .= ' Use Floor to step through Brewall map levels; click a spawn ring to focus that height.';
-		$hint .= ' Open More for line weight, layers, Z fade, and advanced filters.';
-		if ($has_paths) {
-			$hint .= ' Paths draws NPC grid routes and roam boxes; All zone paths (under More) loads every pathgrid in the zone.';
+		// Text alternative for screen readers: what is plotted, not the picture.
+		$kind_counts = array('wave' => 0, 'quest' => 0, 'fixed' => 0);
+		foreach ($safe_points as $sp) {
+			$k = isset($sp['kind']) ? $sp['kind'] : '';
+			if ($k === 'wave') {
+				$kind_counts['wave']++;
+			} elseif ($k === 'cosspawn') {
+				$kind_counts['quest']++;
+			} else {
+				$kind_counts['fixed']++;
+			}
+		}
+		$aria = 'Map of ' . $short_name . ' with ' . count($safe_points) . ' marked spawn point' . (count($safe_points) === 1 ? '' : 's');
+		if ($kind_counts['wave'] > 0) {
+			$aria .= ' (' . $kind_counts['wave'] . ' wave)';
+		}
+		$aria .= '. Arrow keys pan, plus and minus zoom, 0 resets the view.';
+		$help_id = 'map-help' . $suffix;
+		echo "<div id='" . htmlspecialchars($container_id, ENT_QUOTES) . "' class='konva-container' role='application' aria-label='"
+			. htmlspecialchars($aria, ENT_QUOTES) . "' aria-describedby='" . htmlspecialchars($help_id, ENT_QUOTES) . "' tabindex='0'></div>\n";
+
+		// Selected-ring readout: hidden until a ring is clicked or tapped (JS fills it in).
+		$selection_id = 'map-selection' . $suffix;
+		echo "<p id='" . htmlspecialchars($selection_id, ENT_QUOTES) . "' class='map-selection' hidden aria-live='polite'>"
+			. "<strong data-map-control='focus-label'></strong> <span class='map-selection-note' data-map-control='focus-note'></span> "
+			. "<a data-map-control='focus-open' href='#'>Open NPC page</a></p>\n";
+
+		// Legend: only the marker types that are actually on this map.
+		$legend = array();
+		if ($kind_counts['fixed'] > 0) {
+			$legend[] = array('fixed', 'Spawn point');
+		}
+		if ($kind_counts['quest'] > 0) {
+			$legend[] = array('quest', 'Quest-related spawn');
+		}
+		if ($kind_counts['wave'] > 0) {
+			$legend[] = array('wave', 'Wave spawn point');
 		}
 		if ($has_nearby) {
-			$hint .= ' Nearby starts on: use Nearby dist under More to filter cyan rings; click a ring to select it on the map; Agro circles draws radii for the selection and recolors assist-linked neighbors. Open NPC (or Ctrl-click a ring) loads the full page.';
+			$legend[] = array('nearby', 'Nearby static spawn');
 		}
-		echo "<p class='map-hint'>" . htmlspecialchars($hint) . "</p>\n";
+		$has_spawn_area = false;
+		foreach ($safe_roam as $rb) {
+			if (isset($rb['kind']) && $rb['kind'] === 'spawn_box') {
+				$has_spawn_area = true;
+				break;
+			}
+		}
+		if ($has_spawn_area) {
+			$legend[] = array('area', 'Spawn area');
+		}
+		if (count($legend) > 0) {
+			echo "<ul class='map-legend' aria-label='Map legend'>";
+			foreach ($legend as $item) {
+				echo "<li><span class='map-legend-swatch " . $item[0] . "' aria-hidden='true'></span>" . htmlspecialchars($item[1]) . "</li>";
+			}
+			echo "</ul>\n";
+		}
+
+		// Full instructions once per page; later maps just point back to them.
+		static $map_help_emitted = false;
+		if (!$map_help_emitted) {
+			$hint = 'Drag to pan. Use +/−, pinch, or click the map then scroll to zoom (Ctrl+scroll also works). The corner readout shows /loc coordinates (Y, X).';
+			$hint .= ' Use Floor to step through Brewall map levels; click or tap a ring to select it and focus that height.';
+			$hint .= ' Open More for line weight, layers, Z fade, and advanced filters.';
+			if ($has_paths) {
+				$hint .= ' Paths draws NPC grid routes and roam boxes; All zone paths (under More) loads every pathgrid in the zone.';
+			}
+			if ($has_nearby) {
+				$hint .= ' Nearby rings show other static spawns: use Nearby radius under More to filter them; Agro circles draws radii for the selection and recolors assist-linked neighbors. Ctrl-click a ring to open its page in a new tab.';
+			}
+			echo "<details class='map-help' open><summary>How to use this map</summary><p id='" . htmlspecialchars($help_id, ENT_QUOTES) . "'>" . htmlspecialchars($hint) . "</p></details>\n";
+			$map_help_emitted = true;
+		} else {
+			echo "<p class='map-help' id='" . htmlspecialchars($help_id, ENT_QUOTES) . "'>Controls work the same as on the first map on this page.</p>\n";
+		}
 		echo "</div>\n";
 
 		$js_base = htmlspecialchars($root_url . 'js/', ENT_QUOTES);
 		echo "<script>window.AllacloneMapConfigs = window.AllacloneMapConfigs || [];";
-		echo "window.AllacloneMapConfigs.push(" . json_encode($config) . ");";
+		echo "window.AllacloneMapConfigs.push(" . json_encode($config, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) . ");";
 		echo "window.AllacloneMapConfig = window.AllacloneMapConfigs[window.AllacloneMapConfigs.length - 1];</script>\n";
 		if (!$map_scripts_emitted) {
 			echo "<script src='" . $js_base . "konva.min.js'></script>\n";
@@ -1742,7 +1809,7 @@ if (!function_exists('map_quest_spawn_point')) {
 		if (!map_should_render_npc($renderMeta)) {
 			return null;
 		}
-		if ($kind !== 'focus' && $kind !== 'cosspawn' && $kind !== 'nearby') {
+		if ($kind !== 'focus' && $kind !== 'cosspawn' && $kind !== 'nearby' && $kind !== 'wave') {
 			$kind = 'cosspawn';
 		}
 		$pt = array(
@@ -1906,7 +1973,23 @@ if (!function_exists('fetch_encounter_map_data')) {
 		}
 
 		// Literal spawn coords from encounter control-flow edges.
-		$edgeRes = mysqli_query($db, "SELECT to_npc_id, x, y, z FROM $tbquestscriptedge
+		// Wave size/cadence text for tooltips (plain text; only known values).
+		$waveSizeText = '';
+		if (function_exists('quest_fetch_encounter_waves')) {
+			foreach (quest_fetch_encounter_waves($db, $encounter_id) as $wr) {
+				if ($wr['kind'] === 'size' && $wr['count_min'] !== null && $wr['count_max'] !== null) {
+					$n = ($wr['count_min'] === $wr['count_max']) ? (string)$wr['count_min'] : ($wr['count_min'] . '-' . $wr['count_max']);
+					$waveSizeText = $n . ' NPC' . ($wr['count_max'] === 1 ? '' : 's') . ' per wave';
+					if (!empty($wr['pool_points']) && $wr['pool_points'] > 1) {
+						$waveSizeText .= ', random points out of ' . (int)$wr['pool_points'];
+					}
+					break;
+				}
+			}
+		}
+		$waveSpots = array(); // "x|y|z" => array('first' => point, 'names' => list)
+
+		$edgeRes = mysqli_query($db, "SELECT to_npc_id, trigger_kind, x, y, z FROM $tbquestscriptedge
 			WHERE encounter_id=$encounter_id
 			AND edge_kind IN ('spawn2','unique_spawn')
 			AND x IS NOT NULL AND y IS NOT NULL
@@ -1915,16 +1998,42 @@ if (!function_exists('fetch_encounter_map_data')) {
 		while ($edgeRes && ($er = mysqli_fetch_assoc($edgeRes))) {
 			$nid = (int)$er['to_npc_id'];
 			$role = isset($members[$nid]) ? $members[$nid] : 'member';
+			$isWavePoint = ($er['trigger_kind'] === 'timer');
 			$kind = ($role === 'escort' || $role === 'town' || $role === 'governor' || $role === 'boss')
 				? 'focus' : 'cosspawn';
+			if ($isWavePoint) {
+				$kind = 'wave';
+			}
 			$pt = map_quest_spawn_point($nid, $er['x'], $er['y'], $er['z'], $zone_short, $kind, true);
 			if ($pt) {
-				map_quest_points_push($points, $seen, $pt);
+				if ($isWavePoint) {
+					// One marker per spot, listing every wave NPC type that can appear there.
+					$wkey = $pt['x'] . '|' . $pt['y'] . '|' . $pt['z'];
+					if (!isset($waveSpots[$wkey])) {
+						$waveSpots[$wkey] = array('pt' => $pt, 'names' => array());
+					}
+					if (!in_array($pt['label'], $waveSpots[$wkey]['names'], true)) {
+						$waveSpots[$wkey]['names'][] = $pt['label'];
+					}
+				} else {
+					map_quest_points_push($points, $seen, $pt);
+				}
 				$pathNpcIds[$nid] = true;
 			}
 		}
 		if ($edgeRes) {
 			mysqli_free_result($edgeRes);
+		}
+		foreach ($waveSpots as $spot) {
+			$wpt = $spot['pt'];
+			$names = $spot['names'];
+			$shown = implode(', ', array_slice($names, 0, 3));
+			if (count($names) > 3) {
+				$shown .= ' +' . (count($names) - 3) . ' more';
+			}
+			$wpt['label'] = 'Wave spawn point';
+			$wpt['note'] = trim(($waveSizeText !== '' ? $waveSizeText . '. ' : '') . 'Can spawn: ' . $shown);
+			map_quest_points_push($points, $seen, $wpt);
 		}
 
 		// Literal and bounded-area quest_spawn rows from the encounter script file (helper bodies, etc.).
@@ -1946,6 +2055,11 @@ if (!function_exists('fetch_encounter_map_data')) {
 					? 'focus' : 'cosspawn';
 				$pt = map_quest_spawn_point($nid, $sr['x'], $sr['y'], $sr['z'], $zone_short, $kind, true);
 				if ($pt) {
+					if (isset($waveSpots[$pt['x'] . '|' . $pt['y'] . '|' . $pt['z']])) {
+						// Already drawn as a single "wave spawn point" marker.
+						$pathNpcIds[$nid] = true;
+						continue;
+					}
 					map_quest_points_push($points, $seen, $pt);
 					$pathNpcIds[$nid] = true;
 				}

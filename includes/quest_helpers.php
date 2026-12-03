@@ -722,6 +722,268 @@ function quest_order_trade_chain($trades) {
  * Returns list of HTML step strings, or empty array when no player start is found
  * (mechanic-only scripts like miners stay roster-only).
  */
+/** Player-facing label for an encounter member role. */
+function quest_role_label($role) {
+	static $labels = array(
+		'town' => 'Quest giver',
+		'escort' => 'Escort',
+		'rooted' => 'Holds position',
+		'partner' => 'Partner',
+		'boss' => 'Boss',
+		'governor' => 'Script controller',
+		'member' => 'Encounter NPC',
+		'wave_type' => 'Wave NPC',
+	);
+	return isset($labels[$role]) ? $labels[$role] : ucfirst((string)$role);
+}
+
+/**
+ * Collapse roster rows that would read as duplicates (same display name + role) into one
+ * row with a count. Input rows need npc_id, role, label. Returns list of rows with
+ * 'count' and 'ids' added; order of first appearance is kept.
+ */
+function quest_group_roster_rows($rows) {
+	$out = array();
+	$index = array();
+	foreach ($rows as $r) {
+		$key = strtolower($r['label']) . '|' . $r['role'];
+		if (!isset($index[$key])) {
+			$index[$key] = count($out);
+			$r['count'] = 1;
+			$r['ids'] = array((int)$r['npc_id']);
+			$out[] = $r;
+		} else {
+			$i = $index[$key];
+			$out[$i]['count']++;
+			$out[$i]['ids'][] = (int)$r['npc_id'];
+			foreach (array('trade_count', 'say_count') as $k) {
+				if (isset($r[$k])) {
+					$out[$i][$k] = (isset($out[$i][$k]) ? (int)$out[$i][$k] : 0) + (int)$r[$k];
+				}
+			}
+		}
+	}
+	return $out;
+}
+
+/** True when quest_encounter_wave exists (older installs may not have re-imported yet). */
+function quest_encounter_waves_ready($db) {
+	global $tbquestencounterwave;
+	static $ready = null;
+	if ($ready !== null) {
+		return $ready;
+	}
+	$ready = false;
+	if (empty($tbquestencounterwave)) {
+		return $ready;
+	}
+	$res = @mysqli_query($db, "SHOW TABLES LIKE '" . addslashes($tbquestencounterwave) . "'");
+	$ready = ($res && mysqli_num_rows($res) > 0);
+	if ($res) {
+		mysqli_free_result($res);
+	}
+	return $ready;
+}
+
+/** Format milliseconds as m:ss (or h:mm:ss past an hour). */
+function quest_format_duration_ms($ms) {
+	$s = (int)round(((int)$ms) / 1000);
+	if ($s >= 3600) {
+		return sprintf('%d:%02d:%02d', intdiv($s, 3600), intdiv($s % 3600, 60), $s % 60);
+	}
+	return sprintf('%d:%02d', intdiv($s, 60), $s % 60);
+}
+
+/** "1:41-1:50" for a range, "1:40" for a fixed value (en dash for ranges). */
+function quest_format_duration_range($minMs, $maxMs) {
+	if ($minMs === null || $maxMs === null) {
+		return '';
+	}
+	$a = quest_format_duration_ms($minMs);
+	$b = quest_format_duration_ms($maxMs);
+	return ($a === $b) ? $a : ($a . '&ndash;' . $b);
+}
+
+/** Wave rows for one encounter, ordered. */
+function quest_fetch_encounter_waves($db, $encounterId) {
+	global $tbquestencounterwave;
+	$out = array();
+	$encounterId = (int)$encounterId;
+	if ($encounterId <= 0 || !quest_encounter_waves_ready($db)) {
+		return $out;
+	}
+	$res = mysqli_query($db, "SELECT * FROM $tbquestencounterwave WHERE encounter_id=$encounterId ORDER BY ord, id");
+	while ($res && ($r = mysqli_fetch_assoc($res))) {
+		foreach (array('min_ms', 'max_ms', 'count_min', 'count_max', 'pool_points') as $k) {
+			$r[$k] = ($r[$k] === null) ? null : (int)$r[$k];
+		}
+		$out[] = $r;
+	}
+	if ($res) {
+		mysqli_free_result($res);
+	}
+	return $out;
+}
+
+/** "N NPCs per wave" / "2-5 NPCs per wave, from 9 spawn points". Empty when unknown. */
+function quest_wave_size_text($row) {
+	if ($row === null || $row['count_min'] === null || $row['count_max'] === null) {
+		return '';
+	}
+	$n = ($row['count_min'] === $row['count_max'])
+		? (string)$row['count_min']
+		: ($row['count_min'] . '&ndash;' . $row['count_max']);
+	$plural = ($row['count_max'] === 1) ? 'NPC' : 'NPCs';
+	$t = "<strong>$n $plural</strong> per wave";
+	if (!empty($row['pool_points']) && $row['pool_points'] > 1) {
+		$t .= ', at random spawn points (' . (int)$row['pool_points'] . ' possible)';
+	}
+	return $t;
+}
+
+/**
+ * Facts for the "Waves" block as a list of HTML strings. Only known values are shown;
+ * unresolved timers/counts are left out rather than guessed.
+ * @param array $rows rows from quest_fetch_encounter_waves()
+ * @param string $endsWhen optional HTML for the end condition
+ */
+function quest_wave_fact_list($rows, $endsWhen = '') {
+	$facts = array();
+	if (count($rows) === 0) {
+		return $facts;
+	}
+	$sizeRow = null;
+	$timed = array();
+	foreach ($rows as $r) {
+		if ($r['kind'] === 'size') {
+			if ($sizeRow === null) {
+				$sizeRow = $r;
+			}
+		} else {
+			$timed[] = $r;
+		}
+	}
+
+	$manual = false;
+	foreach ($timed as $r) {
+		if ($r['source'] === 'manual') {
+			$manual = true;
+		}
+	}
+
+	if ($manual) {
+		// Hand-written overlay rows are already phrased for readers; keep their order.
+		foreach ($timed as $r) {
+			if ($r['note'] !== '') {
+				$facts[] = htmlspecialchars($r['note']);
+			}
+		}
+	} else {
+		// Pick the repeating wave timer (prefer one named *wave*).
+		$repeatNames = array();
+		foreach ($timed as $r) {
+			if (($r['kind'] === 'interval' || $r['kind'] === 'chain') && $r['min_ms'] !== null) {
+				$repeatNames[$r['timer_name']] = isset($repeatNames[$r['timer_name']]) ? $repeatNames[$r['timer_name']] + 1 : 1;
+			}
+		}
+		$waveTimer = '';
+		foreach (array_keys($repeatNames) as $n) {
+			if (preg_match('/wave/i', $n)) {
+				$waveTimer = $n;
+				break;
+			}
+		}
+		if ($waveTimer === '' && count($repeatNames) > 0) {
+			arsort($repeatNames);
+			$keys = array_keys($repeatNames);
+			$waveTimer = $keys[0];
+		}
+
+		if ($waveTimer !== '') {
+			$armers = array();
+			$ranges = array();
+			foreach ($timed as $r) {
+				if ($r['timer_name'] === $waveTimer && ($r['kind'] === 'interval' || $r['kind'] === 'chain') && $r['min_ms'] !== null) {
+					$ranges[quest_format_duration_range($r['min_ms'], $r['max_ms'])] = true;
+					if ($r['kind'] === 'chain' && $r['after_timer'] !== '') {
+						$armers[$r['after_timer']] = true;
+					}
+				}
+			}
+			$firstText = '';
+			foreach ($timed as $r) {
+				if ($r['kind'] === 'delay' && $r['min_ms'] !== null
+					&& ($r['timer_name'] === $waveTimer || isset($armers[$r['timer_name']]))) {
+					$firstText = quest_format_duration_range($r['min_ms'], $r['max_ms']);
+					break;
+				}
+			}
+			if ($firstText !== '') {
+				$facts[] = 'First wave about <strong>' . $firstText . '</strong> after the event starts';
+			}
+			$rangeList = array_keys($ranges);
+			if (count($rangeList) === 1) {
+				$facts[] = 'Then a new wave about every <strong>' . $rangeList[0] . '</strong>';
+			} elseif (count($rangeList) > 1) {
+				$facts[] = 'Time between waves changes as the event goes on: <strong>' . implode('</strong>, <strong>', array_slice($rangeList, 0, 6)) . '</strong>';
+			}
+		} elseif ($sizeRow !== null) {
+			// One-shot timed spawn: delay matching the size row's timer.
+			foreach ($timed as $r) {
+				if ($r['kind'] === 'delay' && $r['min_ms'] !== null && $r['timer_name'] === $sizeRow['timer_name']) {
+					$facts[] = 'Spawns about <strong>' . quest_format_duration_range($r['min_ms'], $r['max_ms']) . '</strong> after the timer starts';
+					break;
+				}
+			}
+		}
+	}
+
+	$sizeText = quest_wave_size_text($sizeRow);
+	if ($sizeText !== '') {
+		$facts[] = $sizeText;
+	}
+	if ($sizeRow !== null && $sizeRow['note'] !== '') {
+		$facts[] = htmlspecialchars($sizeRow['note']);
+	}
+	if (count($facts) > 0 && $endsWhen !== '') {
+		$facts[] = $endsWhen;
+	}
+	return $facts;
+}
+
+/** Compact one-liner for NPC pages: "2-5 NPCs every 1:41-1:50". Empty when nothing is known. */
+function quest_wave_compact_summary($db, $encounterId) {
+	$rows = quest_fetch_encounter_waves($db, $encounterId);
+	if (count($rows) === 0) {
+		return '';
+	}
+	$size = null;
+	$gap = '';
+	foreach ($rows as $r) {
+		if ($r['kind'] === 'size' && $size === null) {
+			$size = $r;
+		} elseif (($r['kind'] === 'interval' || $r['kind'] === 'chain') && $gap === '' && $r['min_ms'] !== null && $r['source'] !== 'manual') {
+			$gap = quest_format_duration_range($r['min_ms'], $r['max_ms']);
+		}
+	}
+	$parts = array();
+	if ($size !== null && $size['count_min'] !== null) {
+		$parts[] = ($size['count_min'] === $size['count_max'] ? $size['count_min'] : ($size['count_min'] . '&ndash;' . $size['count_max'])) . ' NPCs per wave';
+	}
+	if ($gap !== '') {
+		$parts[] = 'every ' . $gap;
+	}
+	return implode(', ', $parts);
+}
+
+function quest_wave_facts_html($rows, $endsWhen = '') {
+	$facts = quest_wave_fact_list($rows, $endsWhen);
+	if (count($facts) === 0) {
+		return '';
+	}
+	return '<ul class="quest-wave-facts"><li>' . implode('</li><li>', $facts) . '</li></ul>';
+}
+
 function quest_synthesize_encounter_walkthrough($db, $encounterId) {
 	global $tbquestencounter, $tbquestencountermember, $tbquestscriptedge, $root_url;
 
@@ -847,21 +1109,42 @@ function quest_synthesize_encounter_walkthrough($db, $encounterId) {
 	}
 
 	$isFarm = (count($byRole['boss']) === 0 && count($byRole['wave_type']) > 0 && count($winTrades) > 0);
+	// Callers (fungusgrove): three interchangeable callers, one active per contract.
+	$isCallers = (bool)preg_match('#(?:^|/)Callers\.lua$#i', str_replace('\\', '/', $encScriptFile));
 
-	foreach ($startTrades as $t) {
-		$html = quest_walkthrough_handin_html($db, (int)$t['npc_id'], $t['give_ids'], $t['reward_ids'], $root_url);
-		if (count($t['reward_ids']) === 0) {
-			$html .= $isFarm ? ' to start' : ' to start the raid';
+	if ($isCallers && count($startTrades) > 0) {
+		$bits = array();
+		$giveHtml = '';
+		foreach ($startTrades as $t) {
+			if ($giveHtml === '' && count($t['give_ids']) > 0) {
+				$giveHtml = quest_item_link_html($db, (int)$t['give_ids'][0], $root_url);
+			}
+			$rw = array();
+			foreach ($t['reward_ids'] as $rid) {
+				$rw[] = quest_item_link_html($db, (int)$rid, $root_url);
+			}
+			$bits[] = quest_npc_link_html((int)$t['npc_id'], $root_url) . (count($rw) > 0 ? ' (gives ' . implode(', ', $rw) . ')' : '');
 		}
-		$spawnBits = quest_trade_spawn_link_parts($db, (int)$t['npc_id'], $zone);
-		if (count($spawnBits) > 0) {
-			$html .= ' → spawns ' . implode(', ', $spawnBits);
+		$steps[] = 'Hand ' . $giveHtml . ' (or a Jug or Keg of Blargrot for faster waves) to one of the town callers: '
+			. implode('; ', $bits) . '. Each caller leads to its own cave';
+	} else {
+		foreach ($startTrades as $t) {
+			$html = quest_walkthrough_handin_html($db, (int)$t['npc_id'], $t['give_ids'], $t['reward_ids'], $root_url);
+			if (count($t['reward_ids']) === 0) {
+				$html .= $isFarm ? ' to start' : ' to start the raid';
+			}
+			$spawnBits = quest_trade_spawn_link_parts($db, (int)$t['npc_id'], $zone);
+			if (count($spawnBits) > 0) {
+				$html .= ' → spawns ' . implode(', ', $spawnBits);
+			}
+			$steps[] = $html;
 		}
-		$steps[] = $html;
 	}
 
 	// Escort phase
-	if (count($byRole['escort']) > 0) {
+	if ($isCallers) {
+		$steps[] = 'Follow the caller you started to its cave and keep it alive while it calls beasts';
+	} elseif (count($byRole['escort']) > 0) {
 		$names = array();
 		foreach ($byRole['escort'] as $nid) {
 			$names[] = quest_npc_link_html($nid, $root_url);
@@ -895,7 +1178,7 @@ function quest_synthesize_encounter_walkthrough($db, $encounterId) {
 		}
 	}
 	$holdIds = array_values(array_unique($holdIds));
-	if (count($holdIds) > 0) {
+	if (count($holdIds) > 0 && !$isCallers) {
 		$names = array();
 		foreach ($holdIds as $nid) {
 			$names[] = quest_npc_link_html($nid, $root_url);
@@ -903,23 +1186,30 @@ function quest_synthesize_encounter_walkthrough($db, $encounterId) {
 		$steps[] = 'Hold the camp with ' . implode(', ', $names);
 	}
 
-	// Waves + boss
-	$waveCnt = (int)GetFieldByQuery('c', "SELECT COUNT(DISTINCT to_npc_id) AS c FROM $tbquestscriptedge
-		WHERE encounter_id=$encounterId AND trigger_kind='timer' AND confidence IN ('table_field','choose_random')");
+	// Waves + boss. Count matches the roster ("Timed wave NPCs"): wave_type members only.
+	$waveCnt = count($byRole['wave_type']);
 	if ($waveCnt === 0) {
-		$waveCnt = count($byRole['wave_type']);
+		$waveCnt = (int)GetFieldByQuery('c', "SELECT COUNT(DISTINCT to_npc_id) AS c FROM $tbquestscriptedge
+			WHERE encounter_id=$encounterId AND trigger_kind='timer' AND confidence IN ('table_field','choose_random')");
+	}
+	$waveRows = quest_fetch_encounter_waves($db, $encounterId);
+	if ($isCallers) {
+		$endsWhen = 'Ends when you hand the contract back to the cave caller, or the caller dies (no reward)';
+	} elseif ($isFarm) {
+		$endsWhen = 'Ends when you make the stop hand-in below, or an escort or camp NPC dies';
+	} else {
+		$endsWhen = 'Ends when you finish the final hand-in below; the raid fails if an escort or camp NPC dies';
 	}
 	if ($waveCnt > 0 || count($byRole['boss']) > 0) {
 		if ($isFarm) {
-			$wave = 'Waves continue on a timer';
+			$wave = $isCallers ? 'Beasts keep arriving in waves until you stop them' : 'Waves keep coming on a timer until you stop them';
 			if ($waveCnt > 0) {
-				$wave .= ' (' . $waveCnt . ' candidate NPC type' . ($waveCnt === 1 ? '' : 's') . ')';
+				$wave .= ' (' . $waveCnt . ' NPC type' . ($waveCnt === 1 ? '' : 's') . ')';
 			}
-			$wave .= ' until you stop them';
 		} else {
 			$wave = 'Defend against waves';
 			if ($waveCnt > 0) {
-				$wave .= ' (' . $waveCnt . ' candidate NPC type' . ($waveCnt === 1 ? '' : 's') . ')';
+				$wave .= ' (' . $waveCnt . ' NPC type' . ($waveCnt === 1 ? '' : 's') . ')';
 			}
 			if (count($byRole['boss']) > 0) {
 				$bossLinks = array();
@@ -929,15 +1219,36 @@ function quest_synthesize_encounter_walkthrough($db, $encounterId) {
 				$wave .= '; ' . implode(', ', $bossLinks) . ' may appear';
 			}
 		}
-		$steps[] = $wave;
+		$steps[] = $wave . quest_wave_facts_html($waveRows, $endsWhen);
 	}
 
-	foreach ($winTrades as $t) {
-		$html = quest_walkthrough_handin_html($db, (int)$t['npc_id'], $t['give_ids'], $t['reward_ids'], $root_url);
-		if ($isFarm) {
-			$html .= ' to stop';
+	if ($isCallers && count($winTrades) > 0) {
+		$bits = array();
+		$rewardHtml = '';
+		foreach ($winTrades as $t) {
+			$gv = array();
+			foreach ($t['give_ids'] as $gid) {
+				$gv[] = quest_item_link_html($db, (int)$gid, $root_url);
+			}
+			$bits[] = implode(' + ', $gv) . ' to ' . quest_npc_link_html((int)$t['npc_id'], $root_url);
+			if ($rewardHtml === '') {
+				$rw = array();
+				foreach ($t['reward_ids'] as $rid) {
+					$rw[] = quest_item_link_html($db, (int)$rid, $root_url);
+				}
+				$rewardHtml = implode(', ', $rw);
+			}
 		}
-		$steps[] = $html;
+		$steps[] = 'Hand the matching contract back to its cave caller to stop: ' . implode('; ', $bits)
+			. ($rewardHtml !== '' ? ' (usually ' . $rewardHtml . ')' : '');
+	} else {
+		foreach ($winTrades as $t) {
+			$html = quest_walkthrough_handin_html($db, (int)$t['npc_id'], $t['give_ids'], $t['reward_ids'], $root_url);
+			if ($isFarm) {
+				$html .= ' to stop';
+			}
+			$steps[] = $html;
+		}
 	}
 
 	// Fail / stop-on-death
@@ -948,13 +1259,13 @@ function quest_synthesize_encounter_walkthrough($db, $encounterId) {
 		$fc = (int)GetFieldByQuery('c', "SELECT COUNT(*) AS c FROM $tbquestscriptedge
 			WHERE encounter_id=$encounterId AND trigger_kind='death' AND edge_kind='signal'
 			AND from_npc_id IN ($flist)");
-		if ($fc > 0) {
-			$steps[] = $isFarm
-				? 'If the caller dies, calling stops (no stop reward)'
-				: 'If an escort or camp NPC dies, the raid fails';
-		} elseif ($isFarm) {
+		if ($isCallers) {
 			// Callers clears wave state on cave death without a script_edge signal
 			$steps[] = 'If the caller dies, calling stops (no stop reward)';
+		} elseif ($fc > 0) {
+			$steps[] = $isFarm
+				? 'If an escort or camp NPC dies, the event ends without the stop reward'
+				: 'If an escort or camp NPC dies, the raid fails';
 		}
 	}
 
@@ -1223,6 +1534,12 @@ function quest_synthesize_mechanic_walkthrough($db, $encounterId, $zone, $allMem
 	}
 	if ($tres) {
 		mysqli_free_result($tres);
+	}
+
+	// Timed waves / adds: cadence and per-wave size when the script states them.
+	$waveFacts = quest_wave_facts_html(quest_fetch_encounter_waves($db, $encounterId));
+	if ($waveFacts !== '') {
+		$steps[] = 'Timed spawns' . $waveFacts;
 	}
 
 	return $steps;
@@ -1915,12 +2232,12 @@ function quest_print_npc_encounter_section($db, $npcId, $zoneShort) {
 
 	foreach ($encs as $enc) {
 		$eid = (int)$enc['id'];
-		$role = htmlspecialchars($enc['role']);
+		$role = htmlspecialchars(quest_role_label($enc['role']));
 		$name = htmlspecialchars($enc['display_name']);
 		$zoneLink = htmlspecialchars($root_url) . 'quests/zones.php?aZone=' . rawurlencode($enc['zone_short']) . '#encounter-' . $eid;
 		print "<div class='quest-encounter-banner'>";
 		print "<p><strong>Part of <a href=\"$zoneLink\">$name</a></strong>";
-		if ($role !== '' && $role !== 'member') {
+		if ($enc['role'] !== '' && $enc['role'] !== 'member') {
 			print " <span class='quest-npc-meta'>($role)</span>";
 		}
 		print "</p>";
@@ -1931,18 +2248,30 @@ function quest_print_npc_encounter_section($db, $npcId, $zoneShort) {
 			WHERE m.encounter_id=$eid AND m.role NOT IN ('wave_type')
 			ORDER BY FIELD(m.role,'town','escort','rooted','partner','boss','governor','member'), m.npc_id
 			LIMIT 24");
-		$chips = array();
+		$chipRows = array();
 		while ($sib && ($s = mysqli_fetch_assoc($sib))) {
 			$sid = (int)$s['npc_id'];
-			// Hide controller rows whose DB name reads blank (e.g. "_").
+			// Hide controller rows whose DB name reads blank (e.g. "_") and script controllers.
 			if ($s['npc_db_name'] !== null && quest_npc_name_is_blank($s['npc_db_name'])) {
 				continue;
 			}
-			$label = quest_npc_link_html($sid, $root_url);
 			if ($s['role'] === 'governor') {
-				$label .= ' <span class="quest-npc-meta">(governor)</span>';
+				continue;
 			}
-			$chips[] = $label;
+			$chipRows[] = array(
+				'npc_id' => $sid,
+				'role' => $s['role'],
+				'label' => $s['npc_db_name'] ? ReadableNpcName($s['npc_db_name']) : ('NPC ' . $sid),
+			);
+		}
+		$chips = array();
+		foreach (quest_group_roster_rows($chipRows) as $cr) {
+			$chip = quest_npc_link_html((int)$cr['npc_id'], $root_url);
+			if ($cr['count'] > 1) {
+				$chip .= ' <span class="quest-npc-meta">&times;' . (int)$cr['count'] . '</span>';
+			}
+			$chip .= ' <span class="quest-npc-meta">(' . htmlspecialchars(quest_role_label($cr['role'])) . ')</span>';
+			$chips[] = $chip;
 		}
 		if (count($chips) > 0) {
 			print "<p class='quest-encounter-siblings'>" . implode(' · ', $chips) . "</p>";
@@ -1996,7 +2325,9 @@ function quest_print_npc_encounter_section($db, $npcId, $zoneShort) {
 					if ($cntRes) {
 						mysqli_free_result($cntRes);
 					}
-					$bullets[] = 'Timer waves may spawn <strong>' . $cnt . '</strong> candidate NPC types (see zone encounter list)';
+					$waveSummary = quest_wave_compact_summary($db, $eid);
+					$bullets[] = 'Timer waves draw from <strong>' . $cnt . '</strong> NPC type' . ($cnt === 1 ? '' : 's')
+						. ($waveSummary !== '' ? ' (' . $waveSummary . ')' : '') . ' (see the zone encounter list)';
 					continue;
 				}
 				$seen[$key] = true;

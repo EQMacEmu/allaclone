@@ -249,6 +249,31 @@ CREATE TABLE IF NOT EXISTS `quest_script_edge` (
   KEY `to_npc_id` (`to_npc_id`)
 ) ENGINE=MyISAM DEFAULT CHARSET=latin1;
 
+-- Encounter wave cadence + per-wave size (set_timer durations, NPCs per wave).
+-- kind: delay (first/standalone timer), interval (re-arms itself), chain (armed by
+-- another timer's handler; after_timer), size (NPCs per wave). min_ms/max_ms and
+-- count_min/count_max are NULL when the script value cannot be resolved; random
+-- outcomes are stored as ranges. source = lua (extractor) | manual (overlay).
+CREATE TABLE IF NOT EXISTS `quest_encounter_wave` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `encounter_id` int(11) NOT NULL DEFAULT '0',
+  `ord` smallint(6) NOT NULL DEFAULT '0',
+  `kind` varchar(16) NOT NULL DEFAULT '',
+  `timer_name` varchar(64) NOT NULL DEFAULT '',
+  `after_timer` varchar(64) NOT NULL DEFAULT '',
+  `min_ms` int(11) DEFAULT NULL,
+  `max_ms` int(11) DEFAULT NULL,
+  `count_min` smallint(6) DEFAULT NULL,
+  `count_max` smallint(6) DEFAULT NULL,
+  `pool_points` smallint(6) DEFAULT NULL,
+  `note` varchar(255) NOT NULL DEFAULT '',
+  `source` varchar(16) NOT NULL DEFAULT 'lua',
+  `script_file` varchar(255) NOT NULL DEFAULT '',
+  `line_no` int(11) NOT NULL DEFAULT '0',
+  PRIMARY KEY (`id`),
+  KEY `encounter_id` (`encounter_id`)
+) ENGINE=MyISAM DEFAULT CHARSET=latin1;
+
 -- Last successful import manifest (source version / counts).
 CREATE TABLE IF NOT EXISTS `quest_import_meta` (
   `id` int(11) NOT NULL DEFAULT '1',
