@@ -1473,13 +1473,12 @@ function BuildItemStats($item, $show_name_icon) {
 		if (($item["proceffect"] > 0) && ($item["proceffect"] != $item["worneffect"] && $item["worntype"] != 2)) {
 			$spellname = GetFieldByQuery("name", "SELECT name FROM $tbspells WHERE id=" . $item["proceffect"]);
 			$spellid = (int)$item["proceffect"];
+			// Proc effects scale with the wearer's level (Proc.Level is only the requirement).
 			$proclevel = (int)($item["proclevel"] ?: $item["proclevel2"]);
 			if (!$proclevel) {
 				$proclevel = 1;
 			}
-			$lvlQuery = $proclevel > 0 ? "&level=$proclevel" : "";
-			$lvlAttr = $proclevel > 0 ? " data-spell-level='$proclevel'" : "";
-			array_push($line, "Effect:", "<a href='spell.php?id=$spellid$lvlQuery' data-spell-id='$spellid'$lvlAttr>$spellname</a>", "(Combat)");
+			array_push($line, "Effect:", "<a href='spell.php?id=$spellid' data-spell-id='$spellid'>$spellname</a>", "(Combat)");
 			array_push($line, "(Lvl: " . $proclevel . ")");
 			$procrate = 100 + $item["procrate"];
 			array_push($line, "(Rate: $procrate%)");
@@ -1508,10 +1507,8 @@ function BuildItemStats($item, $show_name_icon) {
 		if (($expansion >= 3) && ($item["focuseffect"] > 0) && ($item["focuseffect"] < 65535)) {
 			$spellname = GetFieldByQuery("name", "SELECT name FROM $tbspells WHERE id=" . $item["focuseffect"]);
 			$effect = (int)$item["focuseffect"];
-			$focuslevel = isset($item["focuslevel"]) ? (int)$item["focuslevel"] : 0;
-			$lvlQuery = $focuslevel > 0 ? "&level=$focuslevel" : "";
-			$lvlAttr = $focuslevel > 0 ? " data-spell-level='$focuslevel'" : "";
-			array_push($line, "Focus Effect:", "<a href='spell.php?id=$effect$lvlQuery' data-spell-id='$effect'$lvlAttr>$spellname</a>");
+			// Focus effects scale with the wearer's level, not the item's focuslevel.
+			array_push($line, "Focus Effect:", "<a href='spell.php?id=$effect' data-spell-id='$effect'>$spellname</a>");
 			$html_string .= implode(" ", $line) . "\n";
 			$line = array();
 		}
@@ -1522,7 +1519,10 @@ function BuildItemStats($item, $show_name_icon) {
 		if (($item["clickeffect"] > 0) && ($item["clickeffect"] < 65535)) {
 			$spellname = GetFieldByQuery("name", "SELECT name FROM $tbspells WHERE id=" . $item["clickeffect"]);
 			$effect = (int)$item["clickeffect"];
-			$clicklevel = (int)$item["clicklevel"];
+			// Only tiered potions (spell 49 or 1252-1266) use the item's clicklevel as caster level.
+			// Other clickies scale with the user's level; clicklevel is just the requirement.
+			$isTieredPotion = ($effect == 49 || ($effect >= 1252 && $effect <= 1266));
+			$clicklevel = $isTieredPotion ? (int)$item["clicklevel"] : 0;
 			$lvlQuery = $clicklevel > 0 ? "&level=$clicklevel" : "";
 			$lvlAttr = $clicklevel > 0 ? " data-spell-level='$clicklevel'" : "";
 			array_push($line, "Effect:", "<a href='spell.php?id=$effect$lvlQuery' data-spell-id='$effect'$lvlAttr>$spellname</a>");
