@@ -13,15 +13,22 @@ if (!$spell || in_array($id, $hide_spell_id)) {
 	exit();
 }
 
+// Caster level for displayed values and verdicts. Defaults to, and is capped at, the server max level.
+$level = isset($_GET['level']) ? sql_int($_GET['level'], $ServerMaxLevel) : $ServerMaxLevel;
+if ($level < 1) {
+	$level = 1;
+}
+if ($level > $ServerMaxLevel) {
+	$level = $ServerMaxLevel;
+}
+
 $Title = "Stacking Info: " . $spell['name'];
 include($includes_dir . 'headers.php');
 
 $isBuff = ((int)$spell['buffdurationformula'] !== 0);
 
-function GetStackingSortScore($row, $slot, $effectId, $maxLevel) {
-	$minlvl = GetSpellMinLevel($row, $maxLevel);
-	$caplvl = max($minlvl, (int)$maxLevel);
-	$val = CalcSpellEffectValue($row["formula$slot"], $row["effect_base_value$slot"], $row["max$slot"], $caplvl, $row["id"]);
+function GetStackingSortScore($row, $slot, $effectId, $lvl) {
+	$val = CalcSpellEffectValue($row["formula$slot"], $row["effect_base_value$slot"], $row["max$slot"], $lvl, $row["id"]);
 	if ($effectId === 59) {
 		// Damage Shield: more negative means stronger DS
 		return -$val;
@@ -29,8 +36,12 @@ function GetStackingSortScore($row, $slot, $effectId, $maxLevel) {
 	return $val;
 }
 
+$explicit = array('blocks' => array(), 'blocked_by' => array(), 'overwrites' => array(), 'overwritten_by' => array());
 $stackingSections = array();
+
 if ($isBuff) {
+	$explicit = BuildStackingExplicit($spell, $level);
+
 	for ($n = 1; $n <= 12; $n++) {
 		$effectId = (int)$spell["effectid$n"];
 		$base = (int)$spell["effect_base_value$n"];
@@ -40,7 +51,7 @@ if ($isBuff) {
 			continue;
 		}
 
-		$selfDesc = FormatSpellEffectText($spell, $n, false);
+		$selfDesc = FormatSpellEffectText($spell, $n, false, $level);
 		if ($selfDesc === null) {
 			continue;
 		}
@@ -60,15 +71,17 @@ if ($isBuff) {
 			if (in_array($rowId, $hide_spell_id)) {
 				continue;
 			}
-			$desc = FormatSpellEffectText($row, $n, false);
+			$desc = FormatSpellEffectText($row, $n, false, $level);
 			if ($desc === null) {
 				continue;
 			}
+			$isSelf = ($rowId === $id);
 			$matches[] = array(
 				'id' => $rowId,
 				'name' => $row['name'],
 				'desc' => $desc,
-				'score' => GetStackingSortScore($row, $n, $effectId, $ServerMaxLevel)
+				'verdict' => $isSelf ? null : StackApproxVerdict($spell, $row, $n, $level),
+				'score' => GetStackingSortScore($row, $n, $effectId, $level)
 			);
 		}
 
@@ -85,6 +98,29 @@ if ($isBuff) {
 		);
 	}
 }
+
+$explicitRows = array();
+foreach (array('blocks', 'blocked_by', 'overwrites', 'overwritten_by') as $key) {
+	foreach ($explicit[$key] as $entry) {
+		$explicitRows[] = $entry;
+	}
+}
+
+$approxCounts = array('approx_overwrites' => 0, 'approx_blocked_by' => 0, 'stacks' => 0, 'not_modeled' => 0);
+foreach ($stackingSections as $section) {
+	foreach ($section['matches'] as $match) {
+		if ($match['verdict'] !== null && isset($approxCounts[$match['verdict']])) {
+			$approxCounts[$match['verdict']]++;
+		}
+	}
+}
+
+$explicitLabels = array(
+	'blocks' => 'Blocks',
+	'blocked_by' => 'Blocked by',
+	'overwrites' => 'Overwrites',
+	'overwritten_by' => 'Overwritten by'
+);
 ?>
 
 <div class="container spell-details spell-stacking">
@@ -105,29 +141,106 @@ if ($isBuff) {
 
 		<?php if (!$isBuff) { ?>
 			<p class="spell-stacking-empty">This spell has an instant duration and does not occupy a buff slot.</p>
-		<?php } elseif (empty($stackingSections)) { ?>
-			<p class="spell-stacking-empty">No buff effect slots found for stacking comparison.</p>
 		<?php } else { ?>
-			<?php foreach ($stackingSections as $slotNum => $section) { ?>
-				<div class="spell-stacking-section">
-					<h3>Slot <?= $slotNum ?>: <?= $section['selfDesc'] ?></h3>
+
+			<form method="get" action="spell-stacking.php" class="spell-stacking-level">
+				<input type="hidden" name="id" value="<?= $id ?>" />
+				<label for="stack-level">Caster level</label>
+				<select id="stack-level" name="level">
+					<?php for ($l = 1; $l <= $ServerMaxLevel; $l++) { ?>
+						<option value="<?= $l ?>"<?= ($l === $level) ? ' selected' : '' ?>><?= $l ?></option>
+					<?php } ?>
+				</select>
+				<button type="submit">Update</button>
+				<span class="spell-stacking-level-note">Values and verdicts shown at level <?= $level ?> (max <?= $ServerMaxLevel ?>).</span>
+			</form>
+
+			<div class="spell-stacking-summary">
+				<p><strong>Explicit (exact):</strong>
+					<?= count($explicit['blocks']) ?> blocks ·
+					<?= count($explicit['blocked_by']) ?> blocked by ·
+					<?= count($explicit['overwrites']) ?> overwrites ·
+					<?= count($explicit['overwritten_by']) ?> overwritten by
+				</p>
+				<p><strong>Same-slot (approximate):</strong>
+					<?= $approxCounts['approx_overwrites'] ?> overwrites ·
+					<?= $approxCounts['approx_blocked_by'] ?> blocked by ·
+					<?= $approxCounts['stacks'] ?> stack (ignored) ·
+					<?= $approxCounts['not_modeled'] ?> not modeled
+				</p>
+			</div>
+
+			<div class="spell-stacking-legend">
+				<span class="stack-verdict stack-verdict--blocks">Blocks</span>
+				<span class="stack-verdict stack-verdict--blocked-by">Blocked by</span>
+				<span class="stack-verdict stack-verdict--overwrites">Overwrites</span>
+				<span class="stack-verdict stack-verdict--overwritten-by">Overwritten by</span>
+				<span class="stack-legend-text">Exact, from effect 148/149 rules.</span>
+				<br />
+				<span class="stack-verdict stack-verdict--approx-overwrites">Overwrites (approx)</span>
+				<span class="stack-verdict stack-verdict--approx-blocked-by">Blocked by (approx)</span>
+				<span class="stack-verdict stack-verdict--stacks">Stacks</span>
+				<span class="stack-verdict stack-verdict--not-modeled">Not modeled</span>
+				<span class="stack-legend-text">Approximate same-slot comparison: higher value at this level replaces the other; equal values also replace. Stacks = effect ignored by stacking. Not modeled = mixed beneficial and detrimental.</span>
+			</div>
+
+			<div class="spell-stacking-section spell-stacking-explicit">
+				<h3>Explicit rules (exact, from spell data)</h3>
+				<?php if (empty($explicitRows)) { ?>
+					<p class="spell-stacking-empty">No effect 148/149 rules link this spell to other buffs at level <?= $level ?>.</p>
+				<?php } else { ?>
 					<table class="spell-stacking-table">
 						<thead>
 							<tr>
+								<th>Verdict</th>
 								<th>Spell</th>
-								<th>Slot <?= $slotNum ?> Effect</th>
+								<th>Rule</th>
+								<th>Affected effect at L<?= $level ?></th>
 							</tr>
 						</thead>
 						<tbody>
-							<?php foreach ($section['matches'] as $match) { ?>
-								<tr class="<?= ($match['id'] === $id) ? 'current-spell' : '' ?>">
-									<td><a href="spell.php?id=<?= $match['id'] ?>"><?= htmlspecialchars((string)$match['name'], ENT_QUOTES, 'UTF-8') ?></a></td>
-									<td><?= $match['desc'] ?></td>
+							<?php foreach ($explicitRows as $entry) { ?>
+								<tr>
+									<td><?= StackVerdictBadge($entry['verdict']) ?></td>
+									<td><a href="spell.php?id=<?= $entry['id'] ?>"><?= htmlspecialchars((string)$entry['name'], ENT_QUOTES, 'UTF-8') ?></a></td>
+									<td><?= $entry['text'] ?></td>
+									<td><?= $entry['desc'] ?></td>
 								</tr>
 							<?php } ?>
 						</tbody>
 					</table>
-				</div>
+				<?php } ?>
+			</div>
+
+			<h2 class="spell-stacking-heading">Same-slot comparison (approximate)</h2>
+			<p class="spell-stacking-empty">Generic same-slot comparison for each buff slot. This is not an exact replica of the server rules: bard songs, illusions, and mixed beneficial/detrimental cases are not fully modeled.</p>
+
+			<?php if (empty($stackingSections)) { ?>
+				<p class="spell-stacking-empty">No buff effect slots found for stacking comparison.</p>
+			<?php } else { ?>
+				<?php foreach ($stackingSections as $slotNum => $section) { ?>
+					<div class="spell-stacking-section">
+						<h3>Slot <?= $slotNum ?>: <?= $section['selfDesc'] ?></h3>
+						<table class="spell-stacking-table">
+							<thead>
+								<tr>
+									<th>Verdict</th>
+									<th>Spell</th>
+									<th>Slot <?= $slotNum ?> Effect at L<?= $level ?></th>
+								</tr>
+							</thead>
+							<tbody>
+								<?php foreach ($section['matches'] as $match) { ?>
+									<tr class="<?= ($match['id'] === $id) ? 'current-spell' : '' ?>">
+										<td><?= ($match['verdict'] === null) ? '<span class="stack-verdict stack-verdict--this">This spell</span>' : StackVerdictBadge($match['verdict']) ?></td>
+										<td><a href="spell.php?id=<?= $match['id'] ?>"><?= htmlspecialchars((string)$match['name'], ENT_QUOTES, 'UTF-8') ?></a></td>
+										<td><?= $match['desc'] ?></td>
+									</tr>
+								<?php } ?>
+							</tbody>
+						</table>
+					</div>
+				<?php } ?>
 			<?php } ?>
 		<?php } ?>
 	</div>

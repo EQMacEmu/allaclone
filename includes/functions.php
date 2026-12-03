@@ -791,6 +791,250 @@ function CalcBuffDuration($lvl, $form, $duration) {
 	}
 }
 
+/* ---------------------------------------------------------------------------
+ * Stacking verdicts (mirrors zone/buffstacking.cpp)
+ *  - Explicit: effect 148 (block) and 149 (overwrite) rows, exact per server logic.
+ *  - Approximate: generic same-slot comparison, not an exact server replica.
+ * ------------------------------------------------------------------------- */
+
+// SPA effects the server skips for stacking (BuffStacking::IsSPAIgnoredByStacking).
+function StackIsIgnoredEffect($effectId) {
+	static $ignored = array(13, 24, 35, 36, 57, 65, 66, 79, 116, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 148, 149, 254);
+	return in_array((int)$effectId, $ignored, true);
+}
+
+function StackHasEffect($spell, $effectId) {
+	for ($n = 1; $n <= 12; $n++) {
+		if ((int)$spell["effectid$n"] === (int)$effectId) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// Bard songs carry a class-8 usable flag (anything but 255).
+function StackIsBardSong($spell) {
+	return (int)$spell['classes8'] !== 255;
+}
+
+// Parses 148 (block) and 149 (overwrite) rows.
+// 'slot' is the 1-based target effect slot (raw formula - 201, as in the server).
+// 'threshold' is the server comparison value (abs(max) for blocks, max for overwrites).
+function GetStackingRules($spell) {
+	$rules = array();
+	for ($n = 1; $n <= 12; $n++) {
+		$eff = (int)$spell["effectid$n"];
+		if ($eff !== 148 && $eff !== 149) {
+			continue;
+		}
+		$formula = (int)$spell["formula$n"];
+		$slot0 = ($formula > 200) ? $formula - 201 : $formula;
+		$slot = $slot0 + 1;
+		if ($slot < 1 || $slot > 12) {
+			continue;
+		}
+		$max = (int)$spell["max$n"];
+		$isBlock = ($eff === 148);
+		$rules[] = array(
+			'type' => $isBlock ? 'block' : 'overwrite',
+			'row' => $n,
+			'effect' => (int)$spell["effect_base_value$n"],
+			'formula' => $formula,
+			'slot' => $slot,
+			'max' => $max,
+			'threshold' => $isBlock ? abs($max) : $max
+		);
+	}
+	return $rules;
+}
+
+// Mirrors Mob::IsStackBlocked for one block rule carried by an existing buff.
+// Returns true when $newSpell would be blocked by that rule.
+function StackBlockApplies($rule, $newSpell) {
+	$slot = $rule['slot'];
+	if ((int)$newSpell["effectid$slot"] !== $rule['effect']) {
+		return false;
+	}
+	$value = (int)$newSpell["max$slot"];
+	if ($value === 0) {
+		$value = (int)$newSpell["effect_base_value$slot"];
+	}
+	if ($value > $rule['threshold']) {
+		return false;
+	}
+	// Same-line exception: a matching block rule on the new spell replaces its value (e.g. Protection of the Wild vs Warder's Protection).
+	foreach (GetStackingRules($newSpell) as $own) {
+		if ($own['type'] === 'block' && $own['effect'] === $rule['effect'] && $own['formula'] === $rule['formula']) {
+			$value = $own['max'];
+		}
+	}
+	return $value <= $rule['threshold'];
+}
+
+// Mirrors Mob::ProcessBuffOverwriteEffects for one overwrite rule carried by a newly cast spell.
+// Returns true when that rule would remove the existing buff $target at caster level $level.
+function StackOverwriteApplies($rule, $target, $level) {
+	$slot = $rule['slot'];
+	if ((int)$target["effectid$slot"] !== $rule['effect']) {
+		return false;
+	}
+	if (!(int)$target['goodEffect']) {
+		return false;
+	}
+	if (StackIsBardSong($target) || StackHasEffect($target, 58) || StackHasEffect($target, 101)) {
+		return false;
+	}
+	$value = CalcSpellEffectValue((int)$target["formula$slot"], (int)$target["effect_base_value$slot"], (int)$target["max$slot"], $level, (int)$target['id']);
+	return $value <= $rule['max'];
+}
+
+// Approximate same-slot verdict for $spell vs $cand at the same slot (not exact server logic).
+// Returns one of: approx_overwrites, approx_blocked_by, stacks, not_modeled.
+function StackApproxVerdict($spell, $cand, $slot, $level) {
+	$effect = (int)$spell["effectid$slot"];
+	if (StackIsIgnoredEffect($effect)) {
+		return 'stacks';
+	}
+	if ((int)$spell['goodEffect'] !== (int)$cand['goodEffect']) {
+		return 'not_modeled';
+	}
+	$mine = CalcSpellEffectValue((int)$spell["formula$slot"], (int)$spell["effect_base_value$slot"], (int)$spell["max$slot"], $level, (int)$spell['id']);
+	$theirs = CalcSpellEffectValue((int)$cand["formula$slot"], (int)$cand["effect_base_value$slot"], (int)$cand["max$slot"], $level, (int)$cand['id']);
+	// Damage shields are negative; a more negative value is the stronger shield.
+	if ($effect === 59) {
+		$mine = -$mine;
+		$theirs = -$theirs;
+	}
+	return ($mine >= $theirs) ? 'approx_overwrites' : 'approx_blocked_by';
+}
+
+// Badge markup for a verdict key (exact or approximate).
+function StackVerdictBadge($verdict) {
+	$labels = array(
+		'blocks' => 'Blocks',
+		'blocked_by' => 'Blocked by',
+		'overwrites' => 'Overwrites',
+		'overwritten_by' => 'Overwritten by',
+		'approx_overwrites' => 'Overwrites (approx)',
+		'approx_blocked_by' => 'Blocked by (approx)',
+		'stacks' => 'Stacks',
+		'not_modeled' => 'Not modeled'
+	);
+	$label = isset($labels[$verdict]) ? $labels[$verdict] : $verdict;
+	$cls = 'stack-verdict stack-verdict--' . str_replace('_', '-', $verdict);
+	return '<span class="' . $cls . '">' . $label . '</span>';
+}
+
+// Rule description, e.g. "Max HP in slot 3 with value &le; 1100 (beneficial only)".
+function StackRuleText($rule) {
+	global $dbspelleffects;
+	$name = isset($dbspelleffects[$rule['effect']]) ? $dbspelleffects[$rule['effect']] : 'Effect ' . $rule['effect'];
+	$name = htmlspecialchars((string)$name, ENT_QUOTES, 'UTF-8');
+	if ($rule['type'] === 'block') {
+		return "$name in slot {$rule['slot']} with value &le; {$rule['threshold']}";
+	}
+	return "$name in slot {$rule['slot']} with value &le; {$rule['max']} (beneficial only)";
+}
+
+function StackSlotDesc($row, $slot, $level) {
+	$desc = FormatSpellEffectText($row, $slot, false, $level);
+	return ($desc === null) ? '' : $desc;
+}
+
+function StackMakeEntry($verdict, $row, $rule, $desc) {
+	return array(
+		'verdict' => $verdict,
+		'id' => (int)$row['id'],
+		'name' => $row['name'],
+		'text' => StackRuleText($rule),
+		'desc' => $desc
+	);
+}
+
+function StackPutEntry(&$bucket, $entry) {
+	$bucket[$entry['id']] = $entry;
+}
+
+// Buff spells matching a SQL WHERE fragment, excluding hidden and spell-global rows.
+function FetchStackingCandidates($whereSql) {
+	global $db, $tbspells, $tbspellglobals, $UseSpellGlobals, $hide_spell_id;
+	$query = "SELECT * FROM $tbspells WHERE buffdurationformula != 0 AND ($whereSql)";
+	if ($UseSpellGlobals == true) {
+		$query .= " AND ISNULL((SELECT $tbspellglobals.spellid FROM $tbspellglobals WHERE $tbspellglobals.spellid = $tbspells.id))";
+	}
+	$rows = array();
+	$result = mysqli_query($db, $query);
+	if (!$result) {
+		return $rows;
+	}
+	while ($row = mysqli_fetch_array($result)) {
+		if (in_array((int)$row['id'], $hide_spell_id)) {
+			continue;
+		}
+		$rows[] = $row;
+	}
+	return $rows;
+}
+
+function StackSlotWhere($slot, $effectId) {
+	return "effectid$slot = " . (int)$effectId;
+}
+
+function StackAnySlotWhere($effectId) {
+	$parts = array();
+	for ($n = 1; $n <= 12; $n++) {
+		$parts[] = "effectid$n = " . (int)$effectId;
+	}
+	return implode(' OR ', $parts);
+}
+
+// Explicit (exact) 148/149 verdicts for $spell at caster level $level.
+// Returns: blocks, blocked_by, overwrites, overwritten_by (each keyed by spell id).
+function BuildStackingExplicit($spell, $level) {
+	$myId = (int)$spell['id'];
+	$out = array('blocks' => array(), 'blocked_by' => array(), 'overwrites' => array(), 'overwritten_by' => array());
+
+	// Outgoing: rules this spell carries, applied to other spells.
+	foreach (GetStackingRules($spell) as $rule) {
+		foreach (FetchStackingCandidates(StackSlotWhere($rule['slot'], $rule['effect'])) as $cand) {
+			if ((int)$cand['id'] === $myId) {
+				continue;
+			}
+			if ($rule['type'] === 'block' && StackBlockApplies($rule, $cand)) {
+				StackPutEntry($out['blocks'], StackMakeEntry('blocks', $cand, $rule, StackSlotDesc($cand, $rule['slot'], $level)));
+			} elseif ($rule['type'] === 'overwrite' && StackOverwriteApplies($rule, $cand, $level)) {
+				StackPutEntry($out['overwrites'], StackMakeEntry('overwrites', $cand, $rule, StackSlotDesc($cand, $rule['slot'], $level)));
+			}
+		}
+	}
+
+	// Incoming: block rules on other spells that apply to this spell.
+	foreach (FetchStackingCandidates(StackAnySlotWhere(148)) as $src) {
+		if ((int)$src['id'] === $myId) {
+			continue;
+		}
+		foreach (GetStackingRules($src) as $rule) {
+			if ($rule['type'] === 'block' && StackBlockApplies($rule, $spell)) {
+				StackPutEntry($out['blocked_by'], StackMakeEntry('blocked_by', $src, $rule, StackSlotDesc($spell, $rule['slot'], $level)));
+			}
+		}
+	}
+
+	// Incoming: overwrite rules on other spells that would remove this spell.
+	foreach (FetchStackingCandidates(StackAnySlotWhere(149)) as $src) {
+		if ((int)$src['id'] === $myId) {
+			continue;
+		}
+		foreach (GetStackingRules($src) as $rule) {
+			if ($rule['type'] === 'overwrite' && StackOverwriteApplies($rule, $spell, $level)) {
+				StackPutEntry($out['overwritten_by'], StackMakeEntry('overwritten_by', $src, $rule, StackSlotDesc($spell, $rule['slot'], $level)));
+			}
+		}
+	}
+
+	return $out;
+}
+
 // Returns the lowest valid class level (1..254) that can scribe the spell, or 1 if non-class spell.
 function GetSpellMinLevel($spell, $max_level = 65) {
 	$minlvl = 255;

@@ -3590,6 +3590,69 @@ form.item-refine div .checkbox input:checked + span::after {
   font-weight: bold;
   margin-right: 0.35rem;
 }
+.spell-information .spell-stacking-level {
+  display: -webkit-box;
+  display: -ms-flexbox;
+  display: flex;
+  -ms-flex-wrap: wrap;
+      flex-wrap: wrap;
+  -webkit-box-align: center;
+      -ms-flex-align: center;
+          align-items: center;
+  -webkit-box-pack: center;
+      -ms-flex-pack: center;
+          justify-content: center;
+  gap: 0.5rem;
+  margin: 1rem 0;
+}
+.spell-information .spell-stacking-level-note {
+  opacity: 0.8;
+  font-size: 0.9rem;
+}
+.spell-information .spell-stacking-summary,
+.spell-information .spell-stacking-legend {
+  max-width: 900px;
+  margin: 0.5rem auto;
+  text-align: center;
+  line-height: 2;
+}
+.spell-information .stack-legend-text {
+  opacity: 0.8;
+  font-size: 0.9rem;
+  margin-left: 0.25rem;
+}
+.spell-information .spell-stacking-heading {
+  text-align: center;
+  margin: 2rem 0 0.25rem;
+}
+.spell-information .stack-verdict {
+  display: inline-block;
+  padding: 0.1rem 0.5rem;
+  margin-right: 0.25rem;
+  border-radius: 3px;
+  font-size: 0.85rem;
+  font-weight: bold;
+  white-space: nowrap;
+  color: #fff;
+  background: #777;
+}
+.spell-information .stack-verdict--blocks { background: #b3261e; }
+.spell-information .stack-verdict--blocked-by { background: #c77700; }
+.spell-information .stack-verdict--overwrites { background: #2e7d32; }
+.spell-information .stack-verdict--overwritten-by { background: #1565c0; }
+.spell-information .stack-verdict--approx-overwrites {
+  background: transparent;
+  color: #2e7d32;
+  border: 1px dashed #2e7d32;
+}
+.spell-information .stack-verdict--approx-blocked-by {
+  background: transparent;
+  color: #c77700;
+  border: 1px dashed #c77700;
+}
+.spell-information .stack-verdict--stacks { background: #546e7a; }
+.spell-information .stack-verdict--not-modeled { background: #9e9e9e; }
+.spell-information .stack-verdict--this { background: #6d4c41; }
 .spell-information .spell-stacking-nav {
   display: inline-block;
   margin-left: 1rem;

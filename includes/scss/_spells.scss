@@ -57,6 +57,69 @@
 		}
 	}
 
+	.spell-stacking-level {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		justify-content: center;
+		gap: 0.5rem;
+		margin: 1rem 0;
+	}
+
+	.spell-stacking-level-note {
+		opacity: 0.8;
+		font-size: 0.9rem;
+	}
+
+	.spell-stacking-summary,
+	.spell-stacking-legend {
+		max-width: 900px;
+		margin: 0.5rem auto;
+		text-align: center;
+		line-height: 2;
+	}
+
+	.stack-legend-text {
+		opacity: 0.8;
+		font-size: 0.9rem;
+		margin-left: 0.25rem;
+	}
+
+	.spell-stacking-heading {
+		text-align: center;
+		margin: 2rem 0 0.25rem;
+	}
+
+	.stack-verdict {
+		display: inline-block;
+		padding: 0.1rem 0.5rem;
+		margin-right: 0.25rem;
+		border-radius: 3px;
+		font-size: 0.85rem;
+		font-weight: bold;
+		white-space: nowrap;
+		color: #fff;
+		background: #777;
+
+		&--blocks { background: #b3261e; }
+		&--blocked-by { background: #c77700; }
+		&--overwrites { background: #2e7d32; }
+		&--overwritten-by { background: #1565c0; }
+		&--approx-overwrites {
+			background: transparent;
+			color: #2e7d32;
+			border: 1px dashed #2e7d32;
+		}
+		&--approx-blocked-by {
+			background: transparent;
+			color: #c77700;
+			border: 1px dashed #c77700;
+		}
+		&--stacks { background: #546e7a; }
+		&--not-modeled { background: #9e9e9e; }
+		&--this { background: #6d4c41; }
+	}
+
 	.spell-stacking-nav {
 		display: inline-block;
 		margin-left: 1rem;
