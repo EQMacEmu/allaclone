@@ -519,7 +519,7 @@ function quest_npc_link_list_html($npcIds, $rootUrl = null) {
 }
 
 /** Linked NPC label for death-spawn lists. */
-function quest_npc_link_html($npcId, $rootUrl = null) {
+function quest_npc_link_html($npcId, $rootUrl = null, $withId = false) {
 	global $root_url;
 	if ($rootUrl === null) {
 		$rootUrl = isset($root_url) ? $root_url : '';
@@ -527,6 +527,9 @@ function quest_npc_link_html($npcId, $rootUrl = null) {
 	$npcId = (int)$npcId;
 	$name = GetFieldByQuery('name', "SELECT name FROM npc_types WHERE id=$npcId");
 	$label = $name ? trim(ReadableNpcName($name)) : ("NPC $npcId");
+	if ($withId) {
+		$label .= ' (' . $npcId . ')';
+	}
 	return '<a href="' . htmlspecialchars($rootUrl) . 'npc.php?id=' . $npcId . '">' . htmlspecialchars($label) . '</a>';
 }
 
@@ -1305,12 +1308,25 @@ function quest_encounter_npc_has_win_trade($winTrades, $npcId) {
  * Format a list of NPC IDs for encounter walkthroughs: inline up to $maxInline,
  * otherwise a compact count + expandable details list.
  */
-function quest_format_npc_group_html($npcIds, $rootUrl, $maxInline = 4) {
+function quest_mechanic_label_html($npcId, $rootUrl, $collide = array(), $names = null) {
+	$npcId = (int)$npcId;
+	$withId = !empty($collide[$npcId]);
+	if (is_array($names) && isset($names[$npcId])) {
+		$label = $names[$npcId];
+		if ($withId) {
+			$label .= ' (' . $npcId . ')';
+		}
+		return $label;
+	}
+	return quest_npc_link_html($npcId, $rootUrl, $withId);
+}
+
+function quest_format_npc_group_html($npcIds, $rootUrl, $maxInline = 4, $collide = array(), $names = null) {
 	$ids = array_values(array_unique(array_map('intval', $npcIds)));
 	$links = array();
 	foreach ($ids as $id) {
 		if ($id > 0) {
-			$links[] = quest_npc_link_html($id, $rootUrl);
+			$links[] = quest_mechanic_label_html($id, $rootUrl, $collide, $names);
 		}
 	}
 	$n = count($links);
@@ -1323,6 +1339,508 @@ function quest_format_npc_group_html($npcIds, $rootUrl, $maxInline = 4) {
 	$preview = implode(', ', array_slice($links, 0, 3));
 	return '<details class="quest-inline-group"><summary><strong>' . $n . ' NPCs</strong> (' . $preview . ', …)</summary>'
 		. implode(', ', $links) . '</details>';
+}
+
+/**
+ * Parse a clear-gate trigger_detail. Null when the edge is an ordinary death.
+ * clear:23;spawn:8;repop:18m;total:34 or at:5
+ */
+function quest_clear_gate_parse($detail) {
+	$detail = trim((string)$detail);
+	if (preg_match('/^at:(\d+(?:,\d+)*)$/', $detail, $m)) {
+		$nums = array();
+		foreach (explode(',', $m[1]) as $n) {
+			$nums[] = (int)$n;
+		}
+		return array('at' => $nums, 'count' => null, 'spawn' => null, 'total' => null, 'repop_min' => null);
+	}
+	if (!preg_match('/^clear:(all|\d+)/', $detail, $cm)) {
+		return null;
+	}
+	$gate = array('at' => null, 'count' => null, 'spawn' => null, 'total' => null, 'repop_min' => null);
+	if ($cm[1] !== 'all') {
+		$gate['count'] = (int)$cm[1];
+	}
+	if (preg_match('/(?:^|;)spawn:(\d+)/', $detail, $m)) {
+		$gate['spawn'] = (int)$m[1];
+	}
+	if (preg_match('/(?:^|;)total:(\d+)/', $detail, $m)) {
+		$gate['total'] = (int)$m[1];
+	}
+	if (preg_match('/(?:^|;)repop:(\d+)m/', $detail, $m)) {
+		$gate['repop_min'] = (int)$m[1];
+	}
+	return $gate;
+}
+
+/** Identity ignores how many NPCs the clear spawns, so a spawn and an activation pair up. */
+function quest_clear_gate_identity($gate) {
+	if (!empty($gate['at'])) {
+		return 'at';
+	}
+	$c = $gate['count'] === null ? 'all' : (int)$gate['count'];
+	$t = empty($gate['total']) ? 0 : (int)$gate['total'];
+	$r = empty($gate['repop_min']) ? 0 : (int)$gate['repop_min'];
+	return $c . '|' . $t . '|' . $r;
+}
+
+function quest_join_numbers($nums) {
+	$nums = array_values(array_unique(array_map('intval', $nums)));
+	sort($nums, SORT_NUMERIC);
+	$n = count($nums);
+	if ($n === 0) {
+		return '';
+	}
+	if ($n === 1) {
+		return (string)$nums[0];
+	}
+	if ($n === 2) {
+		return $nums[0] . ' and ' . $nums[1];
+	}
+	$last = array_pop($nums);
+	return implode(', ', $nums) . ', and ' . $last;
+}
+
+/**
+ * Words around the NPC links. $gate null → "On death, …".
+ * $fromCount is how many killers share the handler (any of them, when ungated).
+ */
+function quest_clear_death_sentence($gate, $fromHtml, $toHtml, $activateHtml, $fromCount) {
+	$fromCount = (int)$fromCount;
+	if ($gate === null) {
+		if ($toHtml === '') {
+			return '';
+		}
+		$verb = ($fromCount > 1) ? ' spawn ' : ' spawns ';
+		return 'On death, ' . $fromHtml . $verb . $toHtml;
+	}
+	if (!empty($gate['at'])) {
+		return 'At ' . quest_join_numbers($gate['at']) . ' kills, spawn ' . $toHtml;
+	}
+	$of = ($fromHtml !== '') ? (' of ' . $fromHtml) : '';
+	if ($gate['count'] === null) {
+		$lead = 'Kill all' . $of;
+	} else {
+		$lead = 'Kill all ' . (int)$gate['count'] . $of;
+	}
+	if (!empty($gate['total']) && (int)$gate['total'] !== (int)$gate['count']) {
+		$lead .= ' (' . (int)$gate['total'] . ' total)';
+	}
+	$bits = array();
+	if ($toHtml !== '') {
+		if (!empty($gate['spawn'])) {
+			$bits[] = 'spawn ' . (int)$gate['spawn'] . ' of ' . $toHtml;
+		} else {
+			$bits[] = 'spawn ' . $toHtml;
+		}
+	}
+	if ($activateHtml !== '') {
+		$bits[] = 'make ' . $activateHtml . ' attackable';
+	}
+	if (count($bits) === 0) {
+		return $lead;
+	}
+	$sent = $lead . ' to ' . implode(' and ', $bits);
+	if (!empty($gate['repop_min'])) {
+		$sent .= '. Any still alive repop after ' . (int)$gate['repop_min'] . ' minutes';
+	}
+	return $sent;
+}
+
+/** Ids whose display names collide inside one step get the npc id appended. */
+function quest_name_collide_ids($idToName) {
+	$by = array();
+	foreach ($idToName as $id => $name) {
+		$key = strtolower(trim((string)$name));
+		if ($key === '') {
+			continue;
+		}
+		$by[$key][] = (int)$id;
+	}
+	$out = array();
+	foreach ($by as $ids) {
+		$ids = array_values(array_unique($ids));
+		if (count($ids) > 1) {
+			foreach ($ids as $id) {
+				$out[$id] = true;
+			}
+		}
+	}
+	return $out;
+}
+
+function quest_mechanic_step_before($a, $b) {
+	$fromB = array();
+	foreach ($b['froms'] as $id) {
+		$fromB[(int)$id] = true;
+	}
+	$fromA = array();
+	foreach ($a['froms'] as $id) {
+		$fromA[(int)$id] = true;
+	}
+	foreach ($a['produces'] as $id) {
+		$id = (int)$id;
+		if (isset($fromB[$id]) && !isset($fromA[$id])) {
+			return true;
+		}
+	}
+	$actB = array();
+	foreach ($b['activates'] as $id) {
+		$actB[(int)$id] = true;
+	}
+	foreach ($a['spawns'] as $id) {
+		if (isset($actB[(int)$id])) {
+			return true;
+		}
+	}
+	return false;
+}
+
+function quest_order_mechanic_steps($steps) {
+	$n = count($steps);
+	if ($n <= 1) {
+		return $steps;
+	}
+	$indeg = array();
+	$next = array();
+	for ($i = 0; $i < $n; $i++) {
+		$indeg[$i] = 0;
+		$next[$i] = array();
+	}
+	for ($i = 0; $i < $n; $i++) {
+		for ($j = 0; $j < $n; $j++) {
+			if ($i === $j) {
+				continue;
+			}
+			if (quest_mechanic_step_before($steps[$i], $steps[$j])) {
+				$next[$i][] = $j;
+				$indeg[$j]++;
+			}
+		}
+	}
+	$cmp = function ($a, $b) use ($steps) {
+		$oa = isset($steps[$a]['ord']) ? $steps[$a]['ord'] : $a;
+		$ob = isset($steps[$b]['ord']) ? $steps[$b]['ord'] : $b;
+		if ($oa === $ob) {
+			return $a - $b;
+		}
+		return ($oa < $ob) ? -1 : 1;
+	};
+	$ready = array();
+	for ($i = 0; $i < $n; $i++) {
+		if ($indeg[$i] === 0) {
+			$ready[] = $i;
+		}
+	}
+	usort($ready, $cmp);
+	$out = array();
+	$seen = array();
+	while (count($ready) > 0) {
+		$i = array_shift($ready);
+		if (isset($seen[$i])) {
+			continue;
+		}
+		$seen[$i] = true;
+		$out[] = $steps[$i];
+		$added = false;
+		foreach ($next[$i] as $j) {
+			$indeg[$j]--;
+			if ($indeg[$j] === 0) {
+				$ready[] = $j;
+				$added = true;
+			}
+		}
+		if ($added) {
+			usort($ready, $cmp);
+		}
+	}
+	if (count($out) < $n) {
+		for ($i = 0; $i < $n; $i++) {
+			if (!isset($seen[$i])) {
+				$out[] = $steps[$i];
+			}
+		}
+	}
+	return $out;
+}
+
+function quest_cluster_clear_rows($rows) {
+	$buckets = array();
+	foreach ($rows as $row) {
+		$gate = $row['gate'];
+		$ident = quest_clear_gate_identity($gate);
+		$isAct = ($row['kind'] === 'activate');
+		$placed = false;
+		foreach ($buckets as $i => $b) {
+			if ($b['ident'] !== $ident) {
+				continue;
+			}
+			$shareFrom = in_array($row['from'], $b['froms'], true);
+			$shareTo = (!$isAct && in_array($row['to'], $b['spawns'], true))
+				|| ($isAct && in_array($row['to'], $b['activates'], true));
+			if (!$shareFrom && !$shareTo) {
+				continue;
+			}
+			$buckets[$i]['froms'][] = $row['from'];
+			if ($isAct) {
+				$buckets[$i]['activates'][] = $row['to'];
+			} else {
+				$buckets[$i]['spawns'][] = $row['to'];
+				if (!empty($gate['spawn'])) {
+					$buckets[$i]['spawn_counts'][] = (int)$gate['spawn'];
+				} else {
+					$buckets[$i]['spawn_mixed'] = true;
+				}
+			}
+			if (!empty($gate['at'])) {
+				$buckets[$i]['ats'] = array_merge($buckets[$i]['ats'], $gate['at']);
+			}
+			if ($row['line'] > 0 && ($buckets[$i]['line'] === 0 || $row['line'] < $buckets[$i]['line'])) {
+				$buckets[$i]['line'] = $row['line'];
+			}
+			$placed = true;
+			break;
+		}
+		if ($placed) {
+			continue;
+		}
+		$buckets[] = array(
+			'ident' => $ident,
+			'froms' => array($row['from']),
+			'spawns' => $isAct ? array() : array($row['to']),
+			'activates' => $isAct ? array($row['to']) : array(),
+			'gate' => $gate,
+			'line' => (int)$row['line'],
+			'spawn_counts' => (!$isAct && !empty($gate['spawn'])) ? array((int)$gate['spawn']) : array(),
+			'spawn_mixed' => (!$isAct && empty($gate['spawn'])),
+			'ats' => !empty($gate['at']) ? $gate['at'] : array(),
+		);
+	}
+	$merged = true;
+	while ($merged) {
+		$merged = false;
+		$n = count($buckets);
+		for ($i = 0; $i < $n; $i++) {
+			for ($j = $i + 1; $j < $n; $j++) {
+				if ($buckets[$i]['ident'] !== $buckets[$j]['ident']) {
+					continue;
+				}
+				$fromHit = count(array_intersect($buckets[$i]['froms'], $buckets[$j]['froms'])) > 0;
+				$spawnHit = count(array_intersect($buckets[$i]['spawns'], $buckets[$j]['spawns'])) > 0;
+				$actHit = count(array_intersect($buckets[$i]['activates'], $buckets[$j]['activates'])) > 0;
+				$spawnIntoAct = count(array_intersect($buckets[$i]['froms'], $buckets[$j]['froms'])) > 0;
+				if (!$fromHit && !$spawnHit && !$actHit && !$spawnIntoAct) {
+					continue;
+				}
+				$buckets[$i]['froms'] = array_merge($buckets[$i]['froms'], $buckets[$j]['froms']);
+				$buckets[$i]['spawns'] = array_merge($buckets[$i]['spawns'], $buckets[$j]['spawns']);
+				$buckets[$i]['activates'] = array_merge($buckets[$i]['activates'], $buckets[$j]['activates']);
+				$buckets[$i]['spawn_counts'] = array_merge($buckets[$i]['spawn_counts'], $buckets[$j]['spawn_counts']);
+				$buckets[$i]['ats'] = array_merge($buckets[$i]['ats'], $buckets[$j]['ats']);
+				if (!empty($buckets[$j]['spawn_mixed'])) {
+					$buckets[$i]['spawn_mixed'] = true;
+				}
+				if ($buckets[$j]['line'] > 0 && ($buckets[$i]['line'] === 0 || $buckets[$j]['line'] < $buckets[$i]['line'])) {
+					$buckets[$i]['line'] = $buckets[$j]['line'];
+				}
+				if (!empty($buckets[$j]['gate']['repop_min'])) {
+					$buckets[$i]['gate']['repop_min'] = $buckets[$j]['gate']['repop_min'];
+				}
+				if (!empty($buckets[$j]['gate']['total'])) {
+					$buckets[$i]['gate']['total'] = $buckets[$j]['gate']['total'];
+				}
+				array_splice($buckets, $j, 1);
+				$merged = true;
+				break 2;
+			}
+		}
+	}
+	foreach ($buckets as $i => $b) {
+		$buckets[$i]['froms'] = array_values(array_unique(array_map('intval', $b['froms'])));
+		$buckets[$i]['spawns'] = array_values(array_unique(array_map('intval', $b['spawns'])));
+		$buckets[$i]['activates'] = array_values(array_unique(array_map('intval', $b['activates'])));
+		$gate = $b['gate'];
+		$spawn = null;
+		if (empty($b['spawn_mixed']) && count($b['spawn_counts']) > 0) {
+			$uniq = array_values(array_unique($b['spawn_counts']));
+			if (count($uniq) === 1) {
+				$spawn = (int)$uniq[0];
+			}
+		}
+		$gate['spawn'] = $spawn;
+		if (count($b['ats']) > 0) {
+			$gate['at'] = $b['ats'];
+		}
+		$buckets[$i]['gate'] = $gate;
+	}
+	return $buckets;
+}
+
+function quest_npc_name_map($ids) {
+	$map = array();
+	foreach ($ids as $id) {
+		$id = (int)$id;
+		if ($id <= 0 || isset($map[$id])) {
+			continue;
+		}
+		$name = GetFieldByQuery('name', "SELECT name FROM npc_types WHERE id=$id");
+		$map[$id] = $name ? trim(ReadableNpcName($name)) : ('NPC ' . $id);
+	}
+	return $map;
+}
+
+function quest_mechanic_step_ids($st) {
+	$ids = array();
+	foreach (array('froms', 'spawns', 'activates') as $key) {
+		if (!empty($st[$key])) {
+			foreach ($st[$key] as $id) {
+				$ids[] = (int)$id;
+			}
+		}
+	}
+	if (!empty($st['chain'])) {
+		foreach ($st['chain'] as $id) {
+			$ids[] = (int)$id;
+		}
+	}
+	return $ids;
+}
+
+/** Same display name anywhere in these steps gets the npc id, so side paths stay distinct. */
+function quest_mechanic_name_collide($steps, $names = null) {
+	$ids = array();
+	foreach ($steps as $st) {
+		$ids = array_merge($ids, quest_mechanic_step_ids($st));
+	}
+	if ($names === null) {
+		$names = quest_npc_name_map($ids);
+	}
+	$subset = array();
+	foreach ($ids as $id) {
+		if (isset($names[$id])) {
+			$subset[$id] = $names[$id];
+		}
+	}
+	return quest_name_collide_ids($subset);
+}
+
+function quest_render_chain_html($chain, $rootUrl, $collide, $names, $prefix) {
+	$links = array();
+	foreach ($chain as $cid) {
+		$links[] = quest_mechanic_label_html((int)$cid, $rootUrl, $collide, $names);
+	}
+	$text = implode(' → ', $links) . ' (on death)';
+	if ($prefix) {
+		$text = 'Progression: ' . $text;
+	}
+	return $text;
+}
+
+function quest_render_mechanic_clause($st, $rootUrl, $collide = array(), $names = null) {
+	if (!empty($st['chain']) && count($st['chain']) > 2) {
+		return quest_render_chain_html($st['chain'], $rootUrl, $collide, $names, false);
+	}
+	$fromHtml = quest_format_npc_group_html($st['froms'], $rootUrl, 4, $collide, $names);
+	$toHtml = quest_format_npc_group_html($st['spawns'], $rootUrl, 4, $collide, $names);
+	$actHtml = quest_format_npc_group_html($st['activates'], $rootUrl, 4, $collide, $names);
+	return quest_clear_death_sentence($st['gate'], $fromHtml, $toHtml, $actHtml, count($st['froms']));
+}
+
+/**
+ * Join a clear gate to the single death step it feeds, and that step to the next,
+ * when each link is the only successor and the only predecessor.
+ * A side branch that nothing feeds stays on its own.
+ */
+function quest_stitch_mechanic_steps($steps) {
+	$n = count($steps);
+	if ($n === 0) {
+		return array();
+	}
+	$succ = array();
+	$pred = array();
+	for ($i = 0; $i < $n; $i++) {
+		$succ[$i] = array();
+		$pred[$i] = array();
+	}
+	for ($i = 0; $i < $n; $i++) {
+		for ($j = 0; $j < $n; $j++) {
+			if ($i === $j) {
+				continue;
+			}
+			if (quest_mechanic_step_before($steps[$i], $steps[$j])
+				&& !quest_mechanic_step_before($steps[$j], $steps[$i])) {
+				$succ[$i][] = $j;
+				$pred[$j][] = $i;
+			}
+		}
+	}
+	$next = array();
+	$claimed = array();
+	for ($i = 0; $i < $n; $i++) {
+		if (count($succ[$i]) !== 1) {
+			continue;
+		}
+		$j = $succ[$i][0];
+		if (count($pred[$j]) !== 1) {
+			continue;
+		}
+		$next[$i] = $j;
+		$claimed[$j] = true;
+	}
+	$branches = array();
+	$seen = array();
+	for ($i = 0; $i < $n; $i++) {
+		if (isset($claimed[$i]) || isset($seen[$i])) {
+			continue;
+		}
+		$branch = array();
+		$cur = $i;
+		$guard = 0;
+		while (!isset($seen[$cur]) && $guard < $n) {
+			$seen[$cur] = true;
+			$branch[] = $steps[$cur];
+			if (!isset($next[$cur])) {
+				break;
+			}
+			$cur = $next[$cur];
+			$guard++;
+		}
+		$branches[] = $branch;
+	}
+	for ($i = 0; $i < $n; $i++) {
+		if (!isset($seen[$i])) {
+			$branches[] = array($steps[$i]);
+		}
+	}
+	return $branches;
+}
+
+function quest_render_mechanic_branch($branch, $rootUrl, $collide = array(), $names = null) {
+	if (count($branch) === 0) {
+		return '';
+	}
+	if (count($branch) === 1 && !empty($branch[0]['chain'])) {
+		return quest_render_chain_html($branch[0]['chain'], $rootUrl, $collide, $names, true);
+	}
+	$clauses = array();
+	foreach ($branch as $st) {
+		$clause = quest_render_mechanic_clause($st, $rootUrl, $collide, $names);
+		if ($clause !== '') {
+			$clauses[] = $clause;
+		}
+	}
+	if (count($clauses) === 0) {
+		return '';
+	}
+	$text = $clauses[0];
+	for ($i = 1; $i < count($clauses); $i++) {
+		$text .= ', then ' . lcfirst($clauses[$i]);
+	}
+	return $text;
+}
+
+function quest_render_mechanic_step($st, $rootUrl) {
+	return quest_render_mechanic_branch(array($st), $rootUrl, quest_mechanic_name_collide(array($st)));
 }
 
 function quest_synthesize_mechanic_walkthrough($db, $encounterId, $zone, $allMembers, $rootUrl = null, $scriptFile = '') {
@@ -1369,11 +1887,13 @@ function quest_synthesize_mechanic_walkthrough($db, $encounterId, $zone, $allMem
 		}
 	}
 
-	// Death → spawn edges (script_edge preferred, else quest_death_spawn).
-	$deathEdges = array(); // from => [to, ...]
-	$eres = mysqli_query($db, "SELECT from_npc_id, to_npc_id FROM $tbquestscriptedge
+	// Death → spawn / activate. Clear-gated rows ("Kill all N") are separate from
+	// ungated rows ("On death, any of these").
+	$deathEdges = array(); // from => [to, ...] ungated only
+	$clearRows = array();
+	$eres = mysqli_query($db, "SELECT from_npc_id, to_npc_id, edge_kind, trigger_detail, line_no FROM $tbquestscriptedge
 		WHERE encounter_id=$encounterId AND trigger_kind='death'
-		AND edge_kind IN ('spawn2','unique_spawn') AND to_npc_id>0
+		AND edge_kind IN ('spawn2','unique_spawn','activate') AND to_npc_id>0
 		ORDER BY line_no, id");
 	while ($eres && ($er = mysqli_fetch_assoc($eres))) {
 		$frm = (int)$er['from_npc_id'];
@@ -1384,12 +1904,26 @@ function quest_synthesize_mechanic_walkthrough($db, $encounterId, $zone, $allMem
 		if (!isset($memberSet[$frm]) && !isset($memberSet[$to])) {
 			continue;
 		}
+		$gate = quest_clear_gate_parse(isset($er['trigger_detail']) ? $er['trigger_detail'] : '');
+		if ($gate !== null) {
+			$clearRows[] = array(
+				'from' => $frm,
+				'to' => $to,
+				'kind' => $er['edge_kind'],
+				'gate' => $gate,
+				'line' => (int)$er['line_no'],
+			);
+			continue;
+		}
+		if ($er['edge_kind'] === 'activate') {
+			continue;
+		}
 		$deathEdges[$frm][] = $to;
 	}
 	if ($eres) {
 		mysqli_free_result($eres);
 	}
-	if (count($deathEdges) === 0 && function_exists('quest_death_spawn_table_ready')
+	if (count($deathEdges) === 0 && count($clearRows) === 0 && function_exists('quest_death_spawn_table_ready')
 		&& quest_death_spawn_table_ready($db) && !empty($tbquestdeathspawn)) {
 		$idList = implode(',', $memberIds);
 		$zq = ($zone !== '') ? " AND zone_short='" . addslashes($zone) . "'" : '';
@@ -1428,6 +1962,7 @@ function quest_synthesize_mechanic_walkthrough($db, $encounterId, $zone, $allMem
 	if (count($starts) === 0 && count($deathEdges) > 0) {
 		$starts = array_keys($deathEdges);
 	}
+	$deathSteps = array();
 	$seenChainNpc = array();
 	foreach ($starts as $start) {
 		$chain = array($start);
@@ -1448,11 +1983,17 @@ function quest_synthesize_mechanic_walkthrough($db, $encounterId, $zone, $allMem
 		foreach ($chain as $cid) {
 			$seenChainNpc[$cid] = true;
 		}
-		$links = array();
-		foreach ($chain as $cid) {
-			$links[] = quest_npc_link_html($cid, $rootUrl);
-		}
-		$steps[] = 'Progression: ' . implode(' → ', $links) . ' (on death)';
+		$deathSteps[] = array(
+			'froms' => array((int)$chain[0]),
+			'produces' => array_slice($chain, 1),
+			'spawns' => array_slice($chain, 1),
+			'activates' => array(),
+			'ord' => 100000 + count($deathSteps),
+			'html' => null,
+			'chain' => $chain,
+			'gate' => null,
+			'group' => null,
+		);
 	}
 	// Remaining non-chain deaths: group by shared target set (N:1 and 1:N) in topological order.
 	$remainingByTargetKey = array(); // targetKey => array('froms' => [...], 'tos' => [...])
@@ -1518,10 +2059,39 @@ function quest_synthesize_mechanic_walkthrough($db, $encounterId, $zone, $allMem
 		}
 	}
 	foreach ($orderedGroups as $g) {
-		$fromHtml = quest_format_npc_group_html($g['froms'], $rootUrl, 4);
-		$toHtml = quest_format_npc_group_html($g['tos'], $rootUrl, 4);
-		$verb = (count($g['froms']) > 1) ? ' spawn ' : ' spawns ';
-		$steps[] = 'On death, ' . $fromHtml . $verb . $toHtml;
+		$deathSteps[] = array(
+			'froms' => $g['froms'],
+			'produces' => $g['tos'],
+			'spawns' => $g['tos'],
+			'activates' => array(),
+			'ord' => 200000 + count($deathSteps),
+			'html' => null,
+			'chain' => null,
+			'gate' => null,
+			'group' => $g,
+		);
+	}
+	foreach (quest_cluster_clear_rows($clearRows) as $bucket) {
+		$produces = array_merge($bucket['spawns'], $bucket['activates']);
+		$deathSteps[] = array(
+			'froms' => $bucket['froms'],
+			'produces' => $produces,
+			'spawns' => $bucket['spawns'],
+			'activates' => $bucket['activates'],
+			'ord' => $bucket['line'],
+			'html' => null,
+			'chain' => null,
+			'gate' => $bucket['gate'],
+			'group' => array('froms' => $bucket['froms'], 'tos' => $bucket['spawns'], 'activates' => $bucket['activates']),
+		);
+	}
+	$orderedSteps = quest_order_mechanic_steps($deathSteps);
+	$collide = quest_mechanic_name_collide($orderedSteps);
+	foreach (quest_stitch_mechanic_steps($orderedSteps) as $branch) {
+		$sentence = quest_render_mechanic_branch($branch, $rootUrl, $collide);
+		if ($sentence !== '') {
+			$steps[] = $sentence;
+		}
 	}
 
 	// Timer spawn adds (not table_field wave candidates — concrete timer spawns).

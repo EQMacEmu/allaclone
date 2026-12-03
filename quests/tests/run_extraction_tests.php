@@ -777,6 +777,129 @@ assert_true(count($ring10['encounter_waves']) === 8 && $ring10['encounter_waves'
 $notRing10 = parse_lua_text(file_get_contents($fixtures . '/encounter_callers_farm.lua'), 'encounters/NotRing10.lua');
 assert_true(count($notRing10['encounter_waves']) !== 8, 'Ring10 overlay does not apply to other scripts');
 
+// Clear gates: kill-all counts, not "any death of these types".
+$clearCount = parse_lua_file($fixtures . '/clear_count_jeplak.lua', 'postorms/encounters/ClearCount.lua');
+$clearSpawn = '';
+$clearActivate = '';
+foreach ($clearCount['script_edges'] as $e) {
+	if ($e['trigger_kind'] !== 'death' || (int)$e['from_npc_id'] !== 210099) {
+		continue;
+	}
+	if ($e['edge_kind'] === 'spawn2' && (int)$e['to_npc_id'] === 210099) {
+		$clearSpawn = $e['trigger_detail'];
+	}
+	if ($e['edge_kind'] === 'activate' && (int)$e['to_npc_id'] === 210403) {
+		$clearActivate = $e['trigger_detail'];
+	}
+}
+assert_true($clearSpawn === 'clear:3;spawn:2', 'CountDead gate: kill all 3 spawn points to spawn 2');
+assert_true($clearActivate === 'clear:3', 'CountDead gate activates the boss without a fake spawn');
+
+$clearIsle = parse_lua_file($fixtures . '/clear_count_island.lua', 'poair/encounters/ClearIsle.lua');
+$isleDetail = '';
+$addDetail = '';
+$bossDetail = '';
+foreach ($clearIsle['script_edges'] as $e) {
+	if ($e['trigger_kind'] !== 'death') {
+		continue;
+	}
+	if ((int)$e['from_npc_id'] === 215026 && (int)$e['to_npc_id'] === 215397 && ($e['edge_kind'] === 'spawn2' || $e['edge_kind'] === 'unique_spawn')) {
+		$isleDetail = $e['trigger_detail'];
+	}
+	if ((int)$e['from_npc_id'] === 215397 && (int)$e['to_npc_id'] === 215399) {
+		$addDetail = $e['trigger_detail'];
+	}
+	if ((int)$e['from_npc_id'] === 215399 && (int)$e['to_npc_id'] === 215393) {
+		$bossDetail = $e['trigger_detail'];
+	}
+}
+assert_true($isleDetail === 'clear:3;spawn:2;repop:18m', 'CheckIsland: kill all 3, spawn 2, repop after 18 minutes');
+assert_true($addDetail === 'clear:2', 'all of the spawned add type must die before the boss');
+assert_true($bossDetail === 'death_complete', 'ungated boss death stays a single-death spawn');
+
+require_once dirname(__DIR__) . '/../includes/quest_helpers.php';
+$gated = quest_clear_gate_parse('clear:23;spawn:8');
+$gatedSent = quest_clear_death_sentence($gated, 'trash', 'trash', 'Jeplak', 3);
+assert_true(strpos($gatedSent, 'Kill all 23 of trash') === 0, 'gated sentence leads with the kill count');
+assert_true(strpos($gatedSent, 'spawn 8 of trash') !== false && strpos($gatedSent, 'make Jeplak attackable') !== false, 'gated sentence includes spawn count and activation');
+$repop = quest_clear_gate_parse('clear:19;spawn:4;repop:18m');
+$repopSent = quest_clear_death_sentence($repop, 'isle', 'firesurgers', '', 6);
+assert_true(strpos($repopSent, 'Kill all 19 of isle') !== false && strpos($repopSent, 'repop after 18 minutes') !== false, 'repop minutes are stated');
+$total = quest_clear_gate_parse('clear:11;total:34');
+$totalSent = quest_clear_death_sentence($total, 'trash', '', 'Jeplak', 3);
+assert_true(strpos($totalSent, 'Kill all 11 of trash (34 total)') === 0 && strpos($totalSent, 'make Jeplak attackable') !== false, 'running kill total is kept beside the smaller list');
+$plain = quest_clear_death_sentence(null, 'Jeplak', 'Jeplak, castaway', '', 1);
+assert_true($plain === 'On death, Jeplak spawns Jeplak, castaway', 'ungated single death stays On death');
+$any = quest_clear_death_sentence(null, 'A, B', 'X', '', 2);
+assert_true($any === 'On death, A, B spawn X', 'ungated shared handler is any death, not kill all');
+$collide = quest_name_collide_ids(array(210403 => 'Jeplak', 210472 => 'Jeplak', 210461 => 'castaway'));
+assert_true(isset($collide[210403]) && isset($collide[210472]) && !isset($collide[210461]), 'same display name gets the npc id');
+
+$windsurger = array(
+	'froms' => array(215398),
+	'produces' => array(215399, 215429),
+	'spawns' => array(215399, 215429),
+	'activates' => array(),
+	'gate' => quest_clear_gate_parse('clear:4'),
+	'chain' => null,
+);
+$avatarStep = array(
+	'froms' => array(215399),
+	'produces' => array(215393),
+	'spawns' => array(215393),
+	'activates' => array(),
+	'gate' => null,
+	'chain' => array(215399, 215393),
+);
+$wizard = array(
+	'froms' => array(215450),
+	'produces' => array(215430),
+	'spawns' => array(215430),
+	'activates' => array(),
+	'gate' => null,
+	'chain' => array(215450, 215430),
+);
+$islePhoenix = array(
+	'froms' => array(215026),
+	'produces' => array(215397),
+	'spawns' => array(215397),
+	'activates' => array(),
+	'gate' => quest_clear_gate_parse('clear:19;spawn:4;repop:18m'),
+	'chain' => null,
+);
+$stitchNames = array(
+	215398 => 'A Phoenix Windsurger',
+	215399 => 'Melernil Faal`Armanna',
+	215429 => 'A Firewing Imitor',
+	215393 => 'Avatar of Mist',
+	215450 => 'A Wind Phoenix',
+	215430 => 'Ardent Phoenix of Xegony',
+	215026 => 'A Wind Phoenix',
+	215397 => 'A Phoenix Firesurger',
+);
+$stitched = quest_stitch_mechanic_steps(array($avatarStep, $wizard, $windsurger));
+assert_true(count($stitched) === 2, 'clear gate and the death it feeds become one branch; the side path stays separate');
+$main = null;
+foreach ($stitched as $branch) {
+	if (count($branch) === 2) {
+		$main = $branch;
+	}
+}
+$mainSent = quest_render_mechanic_branch($main, '', array(), $stitchNames);
+assert_true(strpos($mainSent, 'Kill all 4') !== false && strpos($mainSent, 'Avatar of Mist') !== false && strpos($mainSent, ', then ') !== false, 'Melernil clear and avatar death are one sentence');
+assert_true(strpos($mainSent, 'Progression:') === false, 'a stitched branch is not a leftover Progression tail');
+$phoenixSteps = array($islePhoenix, $wizard);
+$phoenixCollide = quest_mechanic_name_collide($phoenixSteps, $stitchNames);
+$phoenixBranches = quest_stitch_mechanic_steps($phoenixSteps);
+$sideSent = '';
+foreach ($phoenixBranches as $branch) {
+	$sentence = quest_render_mechanic_branch($branch, '', $phoenixCollide, $stitchNames);
+	if (strpos($sentence, 'Ardent') !== false) {
+		$sideSent = $sentence;
+	}
+}
+assert_true(strpos($sideSent, '215450') !== false && strpos($sideSent, 'Progression:') === 0, 'the wizard phoenix side path keeps its own progression line and npc id');
+
 fwrite(STDOUT, "\nLimitations (by design):\n");
 fwrite(STDOUT, "- Multiline check_turn_in / count_handed_item tables are not extracted.\n");
 fwrite(STDOUT, "- Variable item ids and ChooseRandom/math.random item rewards are not invented.\n");

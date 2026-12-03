@@ -1299,6 +1299,10 @@ function extract_encounter_graph($text, $rel, &$hints = null) {
 
 	// Null-coordinate spawn edges are kept as distinct rows (e.g. Crazed.lua (0,0) death_location sentinels).
 
+	// Clear gates (kill every spawn in a list, or every mob of a type) are stamped
+	// onto death→spawn / activate edges so the walkthrough can say "Kill all N".
+	encounter_apply_clear_gates($edges, $members, $masked, $locals, $flatArrays, $tupleTables, $bindings, $rel);
+
 	$memberList = array();
 	foreach ($members as $npcId => $role) {
 		$memberList[] = array(
@@ -1314,4 +1318,743 @@ function extract_encounter_graph($text, $rel, &$hints = null) {
 		'members' => $memberList,
 		'script_edges' => $edges,
 	);
+}
+
+/**
+ * Stamp clear-gates onto death edges and copy signal-gated spawns back to the
+ * deaths that signal the controller. Ungated "any of these deaths" edges are left alone.
+ */
+function encounter_apply_clear_gates(&$edges, &$members, $masked, $locals, $flatArrays, $tupleTables, $bindings, $rel) {
+	if (!function_exists('extract_lua_function_body_at') || !function_exists('lua_offset_to_line')) {
+		return;
+	}
+	$funcs = encounter_list_functions($masked);
+	if (count($funcs) === 0) {
+		return;
+	}
+	$ctx = array(
+		'locals' => $locals,
+		'lists' => is_array($flatArrays) ? $flatArrays : array(),
+		'tuples' => is_array($tupleTables) ? $tupleTables : array(),
+		'predicates' => array(),
+	);
+	$ctx['predicates'] = encounter_clear_predicates($funcs, $ctx['lists'], $masked);
+
+	$byName = array();
+	foreach ($funcs as $fn) {
+		$byName[$fn['name']] = $fn;
+	}
+	$deathNpcs = array();
+	$signalFuncs = array();
+	foreach ($bindings as $b) {
+		if ($b['npc_id'] === null || empty($b['callback']) || !isset($byName[$b['callback']])) {
+			continue;
+		}
+		if ($b['event'] === 'death' || $b['event'] === 'death_complete') {
+			$deathNpcs[$b['callback']][(int)$b['npc_id']] = true;
+		}
+		if ($b['event'] === 'signal') {
+			$signalFuncs[$b['callback']] = true;
+		}
+	}
+
+	$signalFrom = array();
+	$lineInfo = array();
+	$spawnCounts = array();
+	$activators = encounter_activator_funcs($funcs);
+	$killTables = encounter_kill_spawn_tables($masked, $locals);
+	$ungatedSpawnFunc = array();
+
+	foreach ($funcs as $fn) {
+		$pending = null;
+		encounter_walk_lines($fn['body'], $fn['start_line'], $ctx, $pending, function ($abs, $line, $stack) use (&$lineInfo, &$spawnCounts, $fn, $locals, $killTables) {
+			$snap = encounter_stack_snapshot($stack);
+			$snap['func'] = $fn['name'];
+			$lineInfo[$abs] = $snap;
+			if ($snap['spawn_count'] && preg_match('/\b(?:eq\.)?(?:spawn2|unique_spawn)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*|\d+)/i', $line, $sm)) {
+				$id = resolve_lua_int_token($sm[1], $locals);
+				if ($id !== null && $id >= 1000) {
+					$prev = isset($spawnCounts[(int)$id]) ? $spawnCounts[(int)$id] : 0;
+					if ((int)$snap['spawn_count'] > $prev) {
+						$spawnCounts[(int)$id] = (int)$snap['spawn_count'];
+					}
+				}
+			}
+			if (preg_match('/\b(?:eq\.)?(?:spawn2|unique_spawn)\s*\(/i', $line)
+				&& preg_match_all('/\b([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*kills?\s*\]/i', $line, $km)) {
+				foreach ($km[1] as $table) {
+					if (!isset($killTables[$table])) {
+						continue;
+					}
+					foreach ($killTables[$table] as $npcId) {
+						if (!isset($spawnCounts[(int)$npcId])) {
+							$spawnCounts[(int)$npcId] = 1;
+						}
+					}
+				}
+			}
+		});
+		$lines = explode("\n", $fn['body']);
+		for ($i = 0; $i < count($lines); $i++) {
+			$abs = $fn['start_line'] + $i;
+			if (!preg_match('/\b(?:eq\.)?(?:spawn2|unique_spawn)\s*\(/i', $lines[$i])) {
+				continue;
+			}
+			$gated = isset($lineInfo[$abs]['gate']) && $lineInfo[$abs]['gate'];
+			if (!$gated) {
+				$ungatedSpawnFunc[$fn['name']] = true;
+			}
+		}
+	}
+
+	foreach ($deathNpcs as $cb => $ids) {
+		if (!isset($byName[$cb])) {
+			continue;
+		}
+		$body = $byName[$cb]['body'];
+		if (preg_match('/\b(?:eq\.)?(?:spawn2|unique_spawn)\s*\(/i', $body)) {
+			continue;
+		}
+		if (!preg_match_all('/\beq\.signal\s*\(\s*(?:[A-Za-z_][A-Za-z0-9_]*|\d+)\s*,\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*\)/', $body, $mm, PREG_SET_ORDER)) {
+			continue;
+		}
+		foreach ($mm as $hit) {
+			$sig = resolve_lua_int_token($hit[1], $locals);
+			if ($sig === null) {
+				continue;
+			}
+			foreach ($ids as $npcId => $_) {
+				$signalFrom[(int)$sig][(int)$npcId] = true;
+			}
+		}
+	}
+
+	$seen = array();
+	foreach ($edges as $edge) {
+		$seen[encounter_edge_key($edge)] = true;
+	}
+
+	$add = function ($edge) use (&$edges, &$seen, &$members, $rel) {
+		if (!isset($edge['script_file'])) {
+			$edge['script_file'] = $rel;
+		}
+		if (!isset($edge['confidence'])) {
+			$edge['confidence'] = 'literal';
+		}
+		$k = encounter_edge_key($edge);
+		if (isset($seen[$k])) {
+			return;
+		}
+		$seen[$k] = true;
+		$edges[] = $edge;
+		$to = isset($edge['to_npc_id']) ? (int)$edge['to_npc_id'] : 0;
+		if ($to > 0 && !isset($members[$to])) {
+			$members[$to] = 'member';
+		}
+	};
+
+	foreach ($edges as $idx => $edge) {
+		$kind = $edge['edge_kind'];
+		if ($kind !== 'spawn2' && $kind !== 'unique_spawn') {
+			continue;
+		}
+		$line = isset($edge['line_no']) ? (int)$edge['line_no'] : 0;
+		if ($line <= 0 || !isset($lineInfo[$line]) || empty($lineInfo[$line]['gate'])) {
+			continue;
+		}
+		$info = $lineInfo[$line];
+		if ($edge['trigger_kind'] === 'death') {
+			$cb = isset($info['func']) ? $info['func'] : '';
+			$fromSet = ($cb !== '' && isset($deathNpcs[$cb])) ? array_keys($deathNpcs[$cb]) : array((int)$edge['from_npc_id']);
+			$detail = encounter_clear_detail($info['gate'], $info['spawn_count'], (int)$edge['from_npc_id'], $spawnCounts, $fromSet);
+			if ($detail !== '') {
+				$edges[$idx]['trigger_detail'] = $detail;
+			}
+			continue;
+		}
+		if ($edge['trigger_kind'] !== 'signal' || empty($info['signal'])) {
+			continue;
+		}
+		$sig = (int)$info['signal'];
+		if (empty($signalFrom[$sig])) {
+			continue;
+		}
+		$fromSet = array_keys($signalFrom[$sig]);
+		foreach ($signalFrom[$sig] as $fromId => $_) {
+			$detail = encounter_clear_detail($info['gate'], $info['spawn_count'], (int)$fromId, $spawnCounts, $fromSet);
+			if ($detail === '') {
+				continue;
+			}
+			$copy = $edge;
+			$copy['from_npc_id'] = (int)$fromId;
+			$copy['trigger_kind'] = 'death';
+			$copy['trigger_detail'] = $detail;
+			$add($copy);
+		}
+	}
+
+	foreach ($funcs as $fn) {
+		$lines = explode("\n", $fn['body']);
+		$isDeath = isset($deathNpcs[$fn['name']]);
+		$isSignal = isset($signalFuncs[$fn['name']]);
+		if (!$isDeath && !$isSignal) {
+			continue;
+		}
+		$skipDeathActivate = $isDeath && isset($ungatedSpawnFunc[$fn['name']]);
+		for ($i = 0; $i < count($lines); $i++) {
+			$abs = $fn['start_line'] + $i;
+			$line = $lines[$i];
+			if (!isset($lineInfo[$abs])) {
+				continue;
+			}
+			$info = $lineInfo[$abs];
+			$froms = array();
+			if ($isSignal && !empty($info['signal']) && !empty($signalFrom[(int)$info['signal']])) {
+				$froms = array_keys($signalFrom[(int)$info['signal']]);
+			} elseif ($isDeath && !$skipDeathActivate) {
+				$froms = array_keys($deathNpcs[$fn['name']]);
+			}
+			if (count($froms) === 0) {
+				continue;
+			}
+
+			if (!empty($info['gate'])) {
+				$targets = encounter_activate_targets($line, $lines, $i, $info, $locals, $activators);
+				if (count($targets) > 0) {
+					$detail = encounter_clear_detail($info['gate'], null, (int)$froms[0], $spawnCounts, $froms);
+					if ($detail !== '') {
+						foreach ($froms as $fromId) {
+							$fromDetail = encounter_clear_detail($info['gate'], null, (int)$fromId, $spawnCounts, $froms);
+							foreach ($targets as $toId) {
+								$add(array(
+									'from_npc_id' => (int)$fromId,
+									'to_npc_id' => (int)$toId,
+									'edge_kind' => 'activate',
+									'trigger_kind' => 'death',
+									'trigger_detail' => $fromDetail,
+									'call_kind' => '',
+									'x' => null, 'y' => null, 'z' => null, 'heading' => null,
+									'confidence' => 'literal',
+									'line_no' => $abs,
+									'script_file' => $rel,
+								));
+							}
+						}
+					}
+				}
+			}
+
+			if (preg_match('/\b(?:eq\.)?(?:spawn2|unique_spawn)\s*\(/i', $line)
+				&& preg_match_all('/\b([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*kills?\s*\]/i', $line, $km)) {
+				foreach ($km[1] as $table) {
+					if (!isset($killTables[$table])) {
+						continue;
+					}
+					foreach ($killTables[$table] as $kill => $npcId) {
+						foreach ($froms as $fromId) {
+							$add(array(
+								'from_npc_id' => (int)$fromId,
+								'to_npc_id' => (int)$npcId,
+								'edge_kind' => 'spawn2',
+								'trigger_kind' => 'death',
+								'trigger_detail' => 'at:' . (int)$kill,
+								'call_kind' => 'spawn2',
+								'x' => null, 'y' => null, 'z' => null, 'heading' => null,
+								'confidence' => 'literal',
+								'line_no' => $abs,
+								'script_file' => $rel,
+							));
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+function encounter_list_functions($masked) {
+	$funcs = array();
+	if (!preg_match_all('/\bfunction\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/', $masked, $m, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
+		return $funcs;
+	}
+	foreach ($m as $hit) {
+		$info = extract_lua_function_body_at($masked, $hit[0][1]);
+		if ($info === null) {
+			continue;
+		}
+		$funcs[] = array(
+			'name' => $hit[1][0],
+			'body' => $info[0],
+			'start_line' => lua_offset_to_line($masked, $info[1]),
+		);
+	}
+	return $funcs;
+}
+
+function encounter_clear_predicates($funcs, $lists, $masked) {
+	$repopLists = array();
+	foreach ($funcs as $fn) {
+		if (!preg_match('/repop/i', $fn['name'])) {
+			continue;
+		}
+		if (preg_match_all('/\bipairs\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)/', $fn['body'], $im)) {
+			foreach ($im[1] as $list) {
+				$repopLists[$list] = true;
+			}
+		}
+	}
+	$preds = array();
+	foreach ($funcs as $fn) {
+		$body = $fn['body'];
+		if (stripos($body, 'GetSpawnByID') === false || stripos($body, 'valid') === false) {
+			continue;
+		}
+		if (!preg_match('/\bipairs\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)/', $body, $im)) {
+			continue;
+		}
+		$fails = preg_match('/\breturn\s+false\b/', $body) || preg_match('/\ballDead\s*=\s*false\b/', $body);
+		if (!$fails) {
+			continue;
+		}
+		$list = $im[1];
+		$kind = isset($lists[$list]) ? 'list' : 'param';
+		$repop = null;
+		if ($kind === 'list' && isset($repopLists[$list])) {
+			$repop = encounter_fail_branch_repop_minutes($body, $fn['start_line']);
+		}
+		$preds[$fn['name']] = array(
+			'kind' => $kind,
+			'list' => $kind === 'list' ? $list : null,
+			'count' => $kind === 'list' ? count($lists[$list]) : null,
+			'repop_min' => $repop,
+		);
+	}
+	return $preds;
+}
+
+function encounter_fail_branch_repop_minutes($body, $startLine) {
+	$found = null;
+	$pending = null;
+	$ctx = array('locals' => array(), 'lists' => array(), 'tuples' => array(), 'predicates' => array());
+	encounter_walk_lines($body, $startLine, $ctx, $pending, function ($abs, $line, $stack) use (&$found) {
+		if (!preg_match('/\beq\.set_timer\s*\([^,]+,\s*(\d+)/', $line, $m)) {
+			return;
+		}
+		foreach ($stack as $frame) {
+			if (!empty($frame['cond']) && strpos($frame['cond'], 'valid') !== false) {
+				$found = (int)$m[1];
+			}
+		}
+	});
+	if ($found === null || $found <= 0) {
+		return null;
+	}
+	$min = (int)round($found / 60000);
+	return $min > 0 ? $min : null;
+}
+
+function encounter_activator_funcs($funcs) {
+	$out = array();
+	foreach ($funcs as $fn) {
+		$body = $fn['body'];
+		if (stripos($body, 'SetBodyType') === false) {
+			continue;
+		}
+		if (!preg_match('/SetSpecialAbility\s*\(\s*24\s*,\s*0\s*\)/', $body)) {
+			continue;
+		}
+		$out[$fn['name']] = true;
+	}
+	return $out;
+}
+
+function encounter_kill_spawn_tables($masked, $locals) {
+	$map = array();
+	if (!function_exists('lua_slice_balanced') || !function_exists('lua_parse_tuple_row')) {
+		return $map;
+	}
+	if (!preg_match_all('/\blocal\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\{/s', $masked, $m, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
+		return $map;
+	}
+	foreach ($m as $hit) {
+		$name = $hit[1][0];
+		$brace = $hit[0][1] + strlen($hit[0][0]) - 1;
+		$slice = lua_slice_balanced($masked, $brace);
+		if ($slice === null || !preg_match('/\[\s*\d+\s*\]\s*=\s*\{/', $slice)) {
+			continue;
+		}
+		$inner = substr($slice, 1, -1);
+		$entries = array();
+		if (preg_match_all('/\[\s*(\d+)\s*\]\s*=\s*\{/', $inner, $km, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
+			foreach ($km as $khit) {
+				$kBrace = $khit[0][1] + strlen($khit[0][0]) - 1;
+				$kSlice = lua_slice_balanced($inner, $kBrace);
+				if ($kSlice === null) {
+					continue;
+				}
+				$row = lua_parse_tuple_row($kSlice, $locals);
+				if (isset($row[1]) && is_int($row[1]) && $row[1] >= 1000) {
+					$entries[(int)$khit[1][0]] = (int)$row[1];
+				}
+			}
+		}
+		if (count($entries) > 0) {
+			$map[$name] = $entries;
+		}
+	}
+	return $map;
+}
+
+function encounter_push_if(&$stack, $word, $cond, $ctx, $pendingList) {
+	if ($word === 'elseif') {
+		$top = count($stack) - 1;
+		if ($top >= 0 && $stack[$top]['kind'] === 'if') {
+			$ancestors = $stack;
+			array_pop($ancestors);
+			$stack[$top] = encounter_if_frame($cond, $ctx, $ancestors, $pendingList);
+		}
+		return;
+	}
+	$stack[] = encounter_if_frame($cond, $ctx, $stack, $pendingList);
+}
+
+function encounter_walk_lines($body, $startLine, $ctx, &$pendingList, $onLine) {
+	$lines = explode("\n", $body);
+	$stack = array();
+	$openCond = null;
+	$n = count($lines);
+	for ($i = 0; $i < $n; $i++) {
+		$line = $lines[$i];
+		$abs = $startLine + $i;
+		$onLine($abs, $line, $stack);
+		if ($openCond !== null) {
+			$then = stripos($line, 'then');
+			if ($then === false) {
+				$openCond['cond'] .= ' ' . trim($line);
+				continue;
+			}
+			$openCond['cond'] .= ' ' . trim(substr($line, 0, $then));
+			encounter_push_if($stack, $openCond['word'], $openCond['cond'], $ctx, $pendingList);
+			$openCond = null;
+			continue;
+		}
+		foreach (encounter_lua_keywords($line) as $kw) {
+			$word = strtolower($kw['kw']);
+			if ($word === 'end' || $word === 'until') {
+				if (count($stack) > 0) {
+					array_pop($stack);
+				}
+				continue;
+			}
+			if ($word === 'else') {
+				$top = count($stack) - 1;
+				if ($top >= 0 && $stack[$top]['kind'] === 'if') {
+					$stack[$top]['gate'] = null;
+					$stack[$top]['signal'] = null;
+					$stack[$top]['cond'] = '';
+				}
+				continue;
+			}
+			if ($word === 'elseif' || $word === 'if') {
+				$cond = encounter_condition_after($line, $kw['pos'], $word);
+				$rest = substr($line, $kw['pos']);
+				if (stripos($rest, 'then') === false) {
+					$openCond = array('word' => $word, 'cond' => $cond);
+					continue;
+				}
+				encounter_push_if($stack, $word, $cond, $ctx, $pendingList);
+				continue;
+			}
+			if ($word === 'for' || $word === 'while') {
+				$stack[] = array(
+					'kind' => $word,
+					'gate' => null,
+					'signal' => null,
+					'cond' => '',
+					'spawn_count' => encounter_loop_count($line, $ctx),
+				);
+				continue;
+			}
+			if ($word === 'function' || $word === 'repeat') {
+				$stack[] = array(
+					'kind' => $word,
+					'gate' => null,
+					'signal' => null,
+					'cond' => '',
+					'spawn_count' => null,
+				);
+			}
+		}
+		if (preg_match('/\b([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)/', $line, $cm)) {
+			$pred = isset($ctx['predicates'][$cm[1]]) ? $ctx['predicates'][$cm[1]] : null;
+			if ($pred && $pred['kind'] === 'param') {
+				$pendingList = $cm[2];
+			}
+		}
+	}
+}
+
+function encounter_lua_keywords($line) {
+	$out = array();
+	$len = strlen($line);
+	$i = 0;
+	$inStr = false;
+	$q = '';
+	while ($i < $len) {
+		$ch = $line[$i];
+		if ($inStr) {
+			if ($ch === '\\') {
+				$i += 2;
+				continue;
+			}
+			if ($ch === $q) {
+				$inStr = false;
+			}
+			$i++;
+			continue;
+		}
+		if ($ch === '"' || $ch === "'") {
+			$inStr = true;
+			$q = $ch;
+			$i++;
+			continue;
+		}
+		if (preg_match('/\G\b(elseif|else|until|function|while|repeat|for|if|end)\b/', $line, $m, 0, $i)) {
+			$out[] = array('kw' => $m[1], 'pos' => $i);
+			$i += strlen($m[1]);
+			continue;
+		}
+		$i++;
+	}
+	return $out;
+}
+
+function encounter_condition_after($line, $pos, $kw) {
+	$start = $pos + strlen($kw);
+	$then = stripos($line, 'then', $start);
+	if ($then === false) {
+		return trim(substr($line, $start));
+	}
+	return trim(substr($line, $start, $then - $start));
+}
+
+function encounter_if_frame($cond, $ctx, $ancestors, $pendingList) {
+	$signal = null;
+	if (preg_match('/e\.signal\s*==\s*(\d+)/', $cond, $m)) {
+		$signal = (int)$m[1];
+	}
+	return array(
+		'kind' => 'if',
+		'gate' => encounter_gate_from_condition($cond, $ctx, $ancestors, $pendingList),
+		'signal' => $signal,
+		'cond' => $cond,
+		'spawn_count' => null,
+	);
+}
+
+function encounter_gate_from_condition($cond, $ctx, $ancestors, $pendingList) {
+	if (preg_match_all('/\b([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)/', $cond, $calls)) {
+		foreach ($calls[1] as $name) {
+			if (isset($ctx['predicates'][$name]) && $ctx['predicates'][$name]['kind'] === 'list') {
+				$pred = $ctx['predicates'][$name];
+				return array(
+					'kind' => 'list',
+					'count' => $pred['count'],
+					'total' => null,
+					'repop_min' => $pred['repop_min'],
+					'types' => array(),
+				);
+			}
+		}
+	}
+	if (preg_match('/\ballDead\b/', $cond) && $pendingList && isset($ctx['lists'][$pendingList])) {
+		$count = count($ctx['lists'][$pendingList]);
+		$total = encounter_ancestor_kill_threshold($ancestors);
+		$gate = array(
+			'kind' => 'list',
+			'count' => $count,
+			'total' => null,
+			'repop_min' => null,
+			'types' => array(),
+		);
+		if ($total !== null && $total > $count) {
+			$gate['total'] = $total;
+		}
+		return $gate;
+	}
+	if (preg_match('/#\s*([A-Za-z_][A-Za-z0-9_]*)/', $cond, $m) && isset($ctx['lists'][$m[1]])) {
+		$list = $m[1];
+		$repop = null;
+		foreach ($ctx['predicates'] as $pred) {
+			if ($pred['kind'] === 'list' && $pred['list'] === $list && !empty($pred['repop_min'])) {
+				$repop = $pred['repop_min'];
+			}
+		}
+		return array(
+			'kind' => 'list',
+			'count' => count($ctx['lists'][$list]),
+			'total' => null,
+			'repop_min' => $repop,
+			'types' => array(),
+		);
+	}
+	if (preg_match('/\bnot\b/i', $cond) && preg_match_all('/IsMobSpawnedByNpcTypeID\s*\(\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*\)/', $cond, $mm)) {
+		$types = array();
+		foreach ($mm[1] as $tok) {
+			$id = resolve_lua_int_token($tok, $ctx['locals']);
+			if ($id !== null && $id >= 1000) {
+				$types[] = (int)$id;
+			}
+		}
+		$types = array_values(array_unique($types));
+		if (count($types) > 0) {
+			return array(
+				'kind' => 'types',
+				'count' => null,
+				'total' => null,
+				'repop_min' => null,
+				'types' => $types,
+			);
+		}
+	}
+	return null;
+}
+
+function encounter_ancestor_kill_threshold($ancestors) {
+	$found = null;
+	foreach ($ancestors as $frame) {
+		if (empty($frame['cond'])) {
+			continue;
+		}
+		if (preg_match('/(?:killed|kills)\s*>=\s*(\d+)/', $frame['cond'], $m)) {
+			$found = (int)$m[1];
+		}
+	}
+	return $found;
+}
+
+function encounter_loop_count($line, $ctx) {
+	if (preg_match('/\bwhile\b[^;\n]*<\s*(\d+)/', $line, $m)) {
+		return (int)$m[1];
+	}
+	if (preg_match('/\bfor\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*\d+\s*,\s*(\d+)/', $line, $m)) {
+		return (int)$m[1];
+	}
+	if (preg_match('/\bipairs\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)/', $line, $m)) {
+		$name = $m[1];
+		if (isset($ctx['lists'][$name])) {
+			return null;
+		}
+		if (isset($ctx['tuples'][$name]['rows'])) {
+			$n = count($ctx['tuples'][$name]['rows']);
+			return $n > 0 ? $n : null;
+		}
+	}
+	return null;
+}
+
+function encounter_stack_snapshot($stack) {
+	$gate = null;
+	$signal = null;
+	$spawn = null;
+	foreach ($stack as $frame) {
+		if (!empty($frame['gate'])) {
+			$gate = $frame['gate'];
+		}
+		if (isset($frame['signal']) && $frame['signal'] !== null) {
+			$signal = (int)$frame['signal'];
+		}
+		if (!empty($frame['spawn_count'])) {
+			$spawn = (int)$frame['spawn_count'];
+		}
+	}
+	return array(
+		'gate' => $gate,
+		'signal' => $signal,
+		'spawn_count' => $spawn,
+		'conds' => array(),
+		'stack' => $stack,
+	);
+}
+
+function encounter_clear_detail($gate, $spawnCount, $fromId, $spawnCounts, $typeFroms = null) {
+	if (!$gate) {
+		return '';
+	}
+	$count = isset($gate['count']) ? $gate['count'] : null;
+	if ($gate['kind'] === 'types') {
+		$count = null;
+		$ids = (is_array($typeFroms) && count($typeFroms) > 0) ? $typeFroms : array((int)$fromId);
+		$sum = 0;
+		$known = 0;
+		$relevant = 0;
+		foreach ($ids as $id) {
+			$id = (int)$id;
+			if (!in_array($id, $gate['types'], true)) {
+				continue;
+			}
+			$relevant++;
+			if (isset($spawnCounts[$id])) {
+				$sum += (int)$spawnCounts[$id];
+				$known++;
+			}
+		}
+		if ($relevant > 0 && $known === $relevant) {
+			$count = $sum;
+		}
+	}
+	$s = 'clear:' . ($count === null ? 'all' : (int)$count);
+	if (!empty($gate['total'])) {
+		$s .= ';total:' . (int)$gate['total'];
+	}
+	if ($spawnCount) {
+		$s .= ';spawn:' . (int)$spawnCount;
+	}
+	if (!empty($gate['repop_min'])) {
+		$s .= ';repop:' . (int)$gate['repop_min'] . 'm';
+	}
+	return substr($s, 0, 64);
+}
+
+function encounter_activate_targets($line, $lines, $idx, $info, $locals, $activators) {
+	$targets = array();
+	$attackable = preg_match('/SetSpecialAbility\s*\(\s*24\s*,\s*0\s*\)/', $line)
+		|| preg_match('/SetBodyType\s*\(\s*1\s*,/', $line);
+	if ($attackable) {
+		$stack = isset($info['stack']) ? $info['stack'] : array();
+		foreach ($stack as $frame) {
+			if (empty($frame['cond'])) {
+				continue;
+			}
+			if (preg_match_all('/==\s*([A-Za-z_][A-Za-z0-9_]*|\d+)/', $frame['cond'], $m)) {
+				foreach ($m[1] as $tok) {
+					$id = resolve_lua_int_token($tok, $locals);
+					if ($id !== null && $id >= 1000) {
+						$targets[] = (int)$id;
+					}
+				}
+			}
+		}
+		for ($j = $idx; $j >= max(0, $idx - 8); $j--) {
+			if (preg_match('/GetNPCByNPCTypeID\s*\(\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*\)/', $lines[$j], $gm)) {
+				$id = resolve_lua_int_token($gm[1], $locals);
+				if ($id !== null && $id >= 1000) {
+					$targets[] = (int)$id;
+					break;
+				}
+			}
+		}
+	}
+	if (preg_match_all('/(?<![.\w])([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*\)/', $line, $hm, PREG_SET_ORDER)) {
+		foreach ($hm as $hit) {
+			if (!isset($activators[$hit[1]])) {
+				continue;
+			}
+			$id = resolve_lua_int_token($hit[2], $locals);
+			if ($id !== null && $id >= 1000) {
+				$targets[] = (int)$id;
+			}
+		}
+	}
+	return array_values(array_unique($targets));
 }
