@@ -895,14 +895,16 @@ function StackApproxVerdict($spell, $cand, $slot, $level) {
 	if (StackIsIgnoredEffect($effect)) {
 		return 'stacks';
 	}
-	if ((int)$spell['goodEffect'] !== (int)$cand['goodEffect']) {
-		return 'not_modeled';
-	}
 	$mine = CalcSpellEffectValue((int)$spell["formula$slot"], (int)$spell["effect_base_value$slot"], (int)$spell["max$slot"], $level, (int)$spell['id']);
 	$theirs = CalcSpellEffectValue((int)$cand["formula$slot"], (int)$cand["effect_base_value$slot"], (int)$cand["max$slot"], $level, (int)$cand['id']);
 	// Attack speed is a percentage where under 100 is a slow (lower is stronger) and over 100 is a haste.
+	// The server compares it without a beneficial/detrimental check, so this runs before the mixed-flag gate
+	// (e.g. Soluan's Vigor is flagged beneficial but slows).
 	if ($effect === 11 && (int)$cand["effectid$slot"] === 11) {
 		return StackAttackSpeedVerdict($mine, $theirs);
+	}
+	if ((int)$spell['goodEffect'] !== (int)$cand['goodEffect']) {
+		return 'not_modeled';
 	}
 	// Damage shields are negative; a more negative value is the stronger shield.
 	if ($effect === 59) {
