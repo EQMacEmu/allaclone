@@ -900,12 +900,35 @@ function StackApproxVerdict($spell, $cand, $slot, $level) {
 	}
 	$mine = CalcSpellEffectValue((int)$spell["formula$slot"], (int)$spell["effect_base_value$slot"], (int)$spell["max$slot"], $level, (int)$spell['id']);
 	$theirs = CalcSpellEffectValue((int)$cand["formula$slot"], (int)$cand["effect_base_value$slot"], (int)$cand["max$slot"], $level, (int)$cand['id']);
+	// Attack speed is a percentage where under 100 is a slow (lower is stronger) and over 100 is a haste.
+	if ($effect === 11 && (int)$cand["effectid$slot"] === 11) {
+		return StackAttackSpeedVerdict($mine, $theirs);
+	}
 	// Damage shields are negative; a more negative value is the stronger shield.
 	if ($effect === 59) {
 		$mine = -$mine;
 		$theirs = -$theirs;
 	}
 	return ($mine >= $theirs) ? 'approx_overwrites' : 'approx_blocked_by';
+}
+
+// Mirrors the SE_AttackSpeed branch of Mob::CheckStackConflict (zone/buffstacking.cpp, lines 688-697).
+// $new is the value of the spell being cast, $old is the value of the buff already on the target.
+// Returns 'approx_overwrites' when the new spell replaces the old one, otherwise 'approx_blocked_by'.
+function StackAttackSpeedVerdict($new, $old) {
+	// A slow overwrites an existing buff when it is equal or stronger (lower value).
+	if ($new < 100 && $new <= $old) {
+		return 'approx_overwrites';
+	}
+	// Any other new attack speed buff is blocked while an existing slow (value at or under 100) is up.
+	if ($old <= 100) {
+		return 'approx_blocked_by';
+	}
+	// Otherwise a haste overwrites an existing haste only when it is equal or higher.
+	if ($new >= 100 && $new >= $old) {
+		return 'approx_overwrites';
+	}
+	return 'approx_blocked_by';
 }
 
 // Badge markup for a verdict key (exact or approximate).

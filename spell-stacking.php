@@ -181,7 +181,7 @@ $explicitLabels = array(
 				<span class="stack-verdict stack-verdict--approx-blocked-by">Blocked by (approx)</span>
 				<span class="stack-verdict stack-verdict--stacks">Stacks</span>
 				<span class="stack-verdict stack-verdict--not-modeled">Not modeled</span>
-				<span class="stack-legend-text">Approximate same-slot comparison: higher value at this level replaces the other; equal values also replace. Stacks = effect ignored by stacking. Not modeled = mixed beneficial and detrimental.</span>
+				<span class="stack-legend-text">Approximate same-slot comparison: higher value at this level replaces the other; equal values also replace. Attack speed is the exception: a slow (under 100) replaces an existing buff only if it is equal or stronger (a lower value), and any other attack speed buff is blocked while a slow is up. Stacks = effect ignored by stacking. Not modeled = mixed beneficial and detrimental.</span>
 			</div>
 
 			<div class="spell-stacking-section spell-stacking-explicit">
