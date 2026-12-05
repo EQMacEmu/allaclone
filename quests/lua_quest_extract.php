@@ -5,12 +5,21 @@
  *
  * Heuristic limits: offline regex / balanced-slice extraction; misses
  * concatenated strings, variable item ids, deep nesting, dynamic spawn /
- * MovePC coords, and non-literal register_npc_event NPC ids (e.g. bare loop vars).
+ * MovePC coords, nested wave-table registrations, and non-literal
+ * register_npc_event NPC ids outside ipairs(local-int-array) loops.
+ * Death spawn2/unique_spawn with eq.ChooseRandom(literal|local-const ids)
+ * expands to candidate edges (NULL coords); unresolved ChooseRandom /
+ * math.random NPC args remain dynamic_death_spawn hints.
+ * Encounter scripts: signal/timer/waypoint control-flow → script_edges
+ * (see lua_quest_encounter_extract.php); wave tables are candidate pools.
  */
 
 if (!defined('ALLACLONE_LUA_QUEST_EXTRACT')) {
-	define('ALLACLONE_LUA_QUEST_EXTRACT', '1.4.1');
+	define('ALLACLONE_LUA_QUEST_EXTRACT', '1.8.0');
 }
+
+require_once dirname(__FILE__) . '/lua_quest_encounter_extract.php';
+require_once dirname(__FILE__) . '/lua_quest_wave_extract.php';
 
 function normalize_npc_key($name) {
 	$s = strtolower(str_replace('_', ' ', $name));
@@ -240,17 +249,12 @@ function lua_offset_to_line($text, $offset) {
 }
 
 /**
- * Find top-level function Name(...) ... end body text (excluding the end line).
- * Returns array(body_text, start_offset, end_offset) or null.
+ * Parse body of a Lua function starting at the `function` keyword offset.
+ * Returns array(body_text, body_start, end_keyword_offset, paren_open, paren_close) or null.
+ * Callers should pass comment-masked text when scanning whole scripts.
  */
-function extract_lua_function_body($text, $funcName) {
-	$text = lua_mask_comments($text);
-	$re = '/\bfunction\s+' . preg_quote($funcName, '/') . '\s*\(/i';
-	if (!preg_match($re, $text, $m, PREG_OFFSET_CAPTURE)) {
-		return null;
-	}
-	$fnStart = $m[0][1];
-	$parenOpen = strpos($text, '(', $fnStart);
+function extract_lua_function_body_at($text, $fnKeywordOffset) {
+	$parenOpen = strpos($text, '(', $fnKeywordOffset);
 	if ($parenOpen === false) {
 		return null;
 	}
@@ -286,7 +290,6 @@ function extract_lua_function_body($text, $funcName) {
 			$i++;
 			continue;
 		}
-		// Word-boundary keyword scan
 		if (preg_match('/\G\b(function|if|for|while|repeat)\b/i', $text, $km, 0, $i)) {
 			$depth++;
 			$i += strlen($km[0]);
@@ -304,7 +307,7 @@ function extract_lua_function_body($text, $funcName) {
 			$depth--;
 			if ($depth === 0) {
 				$body = substr($text, $bodyStart, $i - $bodyStart);
-				return array($body, $bodyStart, $i);
+				return array($body, $bodyStart, $i, $parenOpen, $parenClose);
 			}
 			$i += strlen($em[0]);
 			continue;
@@ -315,10 +318,521 @@ function extract_lua_function_body($text, $funcName) {
 }
 
 /**
+ * Find top-level function Name(...) ... end body text (excluding the end line).
+ * Returns array(body_text, start_offset, end_offset) or null.
+ */
+function extract_lua_function_body($text, $funcName) {
+	$text = lua_mask_comments($text);
+	$re = '/\bfunction\s+' . preg_quote($funcName, '/') . '\s*\(/i';
+	if (!preg_match($re, $text, $m, PREG_OFFSET_CAPTURE)) {
+		return null;
+	}
+	$info = extract_lua_function_body_at($text, $m[0][1]);
+	if ($info === null) {
+		return null;
+	}
+	return array($info[0], $info[1], $info[2]);
+}
+
+/** Parameter names inside function(...); null entries for non-simple params. */
+function extract_lua_param_names($text, $parenOpen, $parenClose) {
+	$inside = substr($text, $parenOpen + 1, $parenClose - $parenOpen - 1);
+	$params = array();
+	if (trim($inside) === '') {
+		return $params;
+	}
+	foreach (explode(',', $inside) as $p) {
+		$p = trim($p);
+		if (preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $p)) {
+			$params[] = $p;
+		} else {
+			$params[] = null;
+		}
+	}
+	return $params;
+}
+
+/** Resolve a simple Lua int token (digits or local const). */
+function resolve_lua_int_token($token, $locals) {
+	$token = trim($token);
+	if ($token === '') {
+		return null;
+	}
+	if (ctype_digit($token)) {
+		return (int)$token;
+	}
+	if (isset($locals[$token])) {
+		return (int)$locals[$token];
+	}
+	return null;
+}
+
+/**
+ * Extract top-level { ... } balanced child slices inside a Lua table body.
+ */
+function lua_extract_top_level_braces($inner) {
+	$slices = array();
+	$len = strlen($inner);
+	$i = 0;
+	while ($i < $len) {
+		$ch = $inner[$i];
+		if ($ch === '"' || $ch === "'") {
+			$q = $ch;
+			$i++;
+			while ($i < $len) {
+				if ($inner[$i] === '\\') {
+					$i += 2;
+					continue;
+				}
+				if ($inner[$i] === $q) {
+					$i++;
+					break;
+				}
+				$i++;
+			}
+			continue;
+		}
+		if ($ch === '{') {
+			$sl = lua_slice_balanced($inner, $i);
+			if ($sl === null) {
+				break;
+			}
+			$slices[] = $sl;
+			$i += strlen($sl);
+			continue;
+		}
+		$i++;
+	}
+	return $slices;
+}
+
+/**
+ * Split a flat Lua table row { a, b, c } into 1-based column values
+ * (int/float literals or resolved local int consts; null for other expressions).
+ */
+function lua_parse_tuple_row($rowSlice, $locals) {
+	$inner = substr($rowSlice, 1, -1);
+	$parts = array();
+	$len = strlen($inner);
+	$start = 0;
+	$depth = 0;
+	for ($i = 0; $i < $len; $i++) {
+		$ch = $inner[$i];
+		if ($ch === '"' || $ch === "'") {
+			$q = $ch;
+			$i++;
+			while ($i < $len) {
+				if ($inner[$i] === '\\') {
+					$i++;
+				} elseif ($inner[$i] === $q) {
+					break;
+				}
+				$i++;
+			}
+			continue;
+		}
+		if ($ch === '(' || $ch === '{' || $ch === '[') {
+			$depth++;
+		} elseif ($ch === ')' || $ch === '}' || $ch === ']') {
+			$depth--;
+		} elseif ($ch === ',' && $depth === 0) {
+			$parts[] = trim(substr($inner, $start, $i - $start));
+			$start = $i + 1;
+		}
+	}
+	$tail = trim(substr($inner, $start));
+	if ($tail !== '') {
+		$parts[] = $tail;
+	}
+	$row = array();
+	$col = 1;
+	foreach ($parts as $p) {
+		if ($p === '') {
+			$col++;
+			continue;
+		}
+		if (preg_match('/^-?\d+$/', $p)) {
+			$row[$col] = (int)$p;
+		} elseif (preg_match('/^-?\d+\.\d+$/', $p)) {
+			$row[$col] = (float)$p;
+		} else {
+			$resolved = resolve_lua_int_token($p, $locals);
+			$row[$col] = ($resolved !== null) ? (int)$resolved : null;
+		}
+		$col++;
+	}
+	return $row;
+}
+
+/**
+ * local NAME = { 123, 456, ... } or { CONST1, CONST2, ... } flat int array tables (first assignment wins).
+ * Skips nested tables (handled by extract_lua_tuple_tables) and key=value structs.
+ */
+function extract_lua_local_int_arrays($text, $locals = null) {
+	$text = lua_mask_comments($text);
+	if ($locals === null) {
+		$locals = extract_lua_local_int_consts($text);
+	}
+	$map = array();
+	if (!preg_match_all('/\blocal\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\{/s', $text, $m, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
+		return $map;
+	}
+	foreach ($m as $hit) {
+		$name = $hit[1][0];
+		if (isset($map[$name])) {
+			continue;
+		}
+		$bracePos = $hit[0][1] + strlen($hit[0][0]) - 1;
+		$slice = lua_slice_balanced($text, $bracePos);
+		if ($slice === null) {
+			continue;
+		}
+		$inner = substr($slice, 1, -1);
+		if (strpos($inner, '{') !== false) {
+			continue;
+		}
+		if (preg_match('/[A-Za-z_][A-Za-z0-9_]*\s*=/', $inner)) {
+			continue;
+		}
+		$parts = preg_split('/\s*,\s*/', trim($inner));
+		if ($parts === false) {
+			continue;
+		}
+		$ids = array();
+		$valid = true;
+		foreach ($parts as $part) {
+			$part = trim($part);
+			if ($part === '') {
+				continue;
+			}
+			$v = resolve_lua_int_token($part, $locals);
+			if ($v === null || $v < 100) {
+				$valid = false;
+				break;
+			}
+			$ids[] = (int)$v;
+		}
+		if ($valid && count($ids) > 0) {
+			$map[$name] = $ids;
+		}
+	}
+	return $map;
+}
+
+/**
+ * Extract 2D and 3D local tuple-row tables:
+ *   local ATTACKERS = { { 211105, 930, 1968, 64, 4 }, ... }
+ *   local BOSS_TABLE = { [44] = { DARWOL_TYPE, 0, 280, -247, 0, "..." }, ... }
+ *   local TRASH = { { { CRAZED1_TYPE, 0, 0, -2484, -1699 }, ... }, ... }
+ * Returns map name => array('depth' => 2|3, 'rows' => list of 1-based col=>val arrays).
+ */
+function extract_lua_tuple_tables($text, $locals = null) {
+	$text = lua_mask_comments($text);
+	if ($locals === null) {
+		$locals = extract_lua_local_int_consts($text);
+	}
+	$map = array();
+	if (!preg_match_all('/\blocal\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\{/s', $text, $m, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
+		return $map;
+	}
+	foreach ($m as $hit) {
+		$name = $hit[1][0];
+		if (isset($map[$name])) {
+			continue;
+		}
+		$bracePos = $hit[0][1] + strlen($hit[0][0]) - 1;
+		$slice = lua_slice_balanced($text, $bracePos);
+		if ($slice === null) {
+			continue;
+		}
+		$inner = substr($slice, 1, -1);
+		if (strpos($inner, '{') === false) {
+			continue;
+		}
+		$children = lua_extract_top_level_braces($inner);
+		if (count($children) === 0) {
+			continue;
+		}
+		$is3d = false;
+		foreach ($children as $child) {
+			if (strpos(substr($child, 1, -1), '{') !== false) {
+				$is3d = true;
+				break;
+			}
+		}
+		$rows = array();
+		if ($is3d) {
+			foreach ($children as $groupSlice) {
+				$subSlices = lua_extract_top_level_braces(substr($groupSlice, 1, -1));
+				foreach ($subSlices as $sub) {
+					if (strpos(substr($sub, 1, -1), '{') !== false) {
+						continue;
+					}
+					$row = lua_parse_tuple_row($sub, $locals);
+					if (count($row) > 0) {
+						$rows[] = $row;
+					}
+				}
+			}
+		} else {
+			foreach ($children as $rowSlice) {
+				if (preg_match('/[A-Za-z_][A-Za-z0-9_]*\s*=/', substr($rowSlice, 1, -1))) {
+					continue;
+				}
+				$row = lua_parse_tuple_row($rowSlice, $locals);
+				if (count($row) > 0) {
+					$rows[] = $row;
+				}
+			}
+		}
+		if (count($rows) > 0) {
+			$map[$name] = array(
+				'depth' => $is3d ? 3 : 2,
+				'rows' => $rows,
+			);
+		}
+	}
+	return $map;
+}
+
+/**
+ * Parse a single flat named-field coordinate record like `{ x = 587, y = 1091, z = -75, h = 128, grid = 33 }`.
+ * Returns map of lowercase field => float/int, or null if it has neither x nor y.
+ */
+function lua_parse_named_coord_record($slice) {
+	$inner = trim(substr($slice, 1, -1));
+	if ($inner === '' || strpos($inner, '{') !== false) {
+		return null;
+	}
+	$rec = array();
+	if (preg_match_all('/\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(-?\d+(?:\.\d+)?)/', $inner, $fm, PREG_SET_ORDER)) {
+		foreach ($fm as $hit) {
+			$k = strtolower($hit[1]);
+			$v = strpos($hit[2], '.') !== false ? (float)$hit[2] : (int)$hit[2];
+			$rec[$k] = $v;
+		}
+	}
+	if (!isset($rec['x']) || !isset($rec['y'])) {
+		return null;
+	}
+	return $rec;
+}
+
+/**
+ * Extract named-field coordinate tables:
+ *   - single:  local SPHERE_SPAWN = { x = 587, y = 1091, z = -75, h = 128 }
+ *   - indexed: local SPAWNS = { { x = 1142, y = 42, z = 80.9, grid = 33 }, ... }
+ * Returns array('single' => name => rec, 'indexed' => name => 1-based list of rec).
+ */
+function extract_lua_named_coord_records($text) {
+	$text = lua_mask_comments($text);
+	$single = array();
+	$indexed = array();
+	if (!preg_match_all('/\blocal\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\{/s', $text, $m, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
+		return array('single' => $single, 'indexed' => $indexed);
+	}
+	foreach ($m as $hit) {
+		$name = $hit[1][0];
+		$bracePos = $hit[0][1] + strlen($hit[0][0]) - 1;
+		$slice = lua_slice_balanced($text, $bracePos);
+		if ($slice === null) {
+			continue;
+		}
+		$inner = substr($slice, 1, -1);
+		if (strpos($inner, '{') === false) {
+			$rec = lua_parse_named_coord_record($slice);
+			if ($rec !== null && !isset($single[$name])) {
+				$single[$name] = $rec;
+			}
+		} else {
+			$children = lua_extract_top_level_braces($inner);
+			$list = array();
+			$idx = 1;
+			foreach ($children as $child) {
+				$rec = lua_parse_named_coord_record($child);
+				if ($rec !== null) {
+					$list[$idx] = $rec;
+				}
+				$idx++;
+			}
+			if (count($list) > 0 && !isset($indexed[$name])) {
+				$indexed[$name] = $list;
+			}
+		}
+	}
+	return array('single' => $single, 'indexed' => $indexed);
+}
+
+/**
+ * Extract keyed nested spawn tables where keys resolve to NPC type IDs (>= 1000)
+ * and values are lists of numeric coordinate tuples, e.g. Fennin.lua:
+ *   local SPAWNS = { [1] = { [REAVER_TYPE] = { { -1621, -588, -166.625, 329 }, ... } } }
+ * Returns map tableName => list of array('npc_id' => int, 'row' => 1-based numeric tuple).
+ */
+function extract_lua_keyed_spawn_tables($text, $locals = null) {
+	$text = lua_mask_comments($text);
+	if ($locals === null) {
+		$locals = extract_lua_local_int_consts($text);
+	}
+	$map = array();
+	if (!preg_match_all('/\blocal\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\{/s', $text, $m, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
+		return $map;
+	}
+	foreach ($m as $hit) {
+		$name = $hit[1][0];
+		if (isset($map[$name])) {
+			continue;
+		}
+		$bracePos = $hit[0][1] + strlen($hit[0][0]) - 1;
+		$slice = lua_slice_balanced($text, $bracePos);
+		if ($slice === null) {
+			continue;
+		}
+		$inner = substr($slice, 1, -1);
+		if (strpos($inner, '[') === false || strpos($inner, '{') === false) {
+			continue;
+		}
+		$entries = array();
+		if (preg_match_all('/\[\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*\]\s*=\s*\{/s', $inner, $km, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
+			foreach ($km as $khit) {
+				$npcId = resolve_lua_int_token($khit[1][0], $locals);
+				if ($npcId === null || $npcId < 1000) {
+					continue;
+				}
+				$kBrace = $khit[0][1] + strlen($khit[0][0]) - 1;
+				$kSlice = lua_slice_balanced($inner, $kBrace);
+				if ($kSlice === null) {
+					continue;
+				}
+				$kInner = substr($kSlice, 1, -1);
+				if (strpos($kInner, '{') === false) {
+					continue;
+				}
+				$rowSlices = lua_extract_top_level_braces($kInner);
+				foreach ($rowSlices as $rs) {
+					if (strpos(substr($rs, 1, -1), '{') !== false) {
+						continue;
+					}
+					$row = lua_parse_tuple_row($rs, $locals);
+					if (count($row) >= 2 && (is_int($row[1]) || is_float($row[1])) && (is_int($row[2]) || is_float($row[2]))) {
+						$entries[] = array('npc_id' => (int)$npcId, 'row' => $row);
+					}
+				}
+			}
+		}
+		if (count($entries) > 0) {
+			$map[$name] = $entries;
+		}
+	}
+	return $map;
+}
+
+/**
+ * Expand for k, var in ipairs/pairs(ARRAY) registrations into per-id bindings.
+ * Supports both flat int arrays (var) and tuple-row tables (var[col]).
+ */
+function expand_binding_from_ipairs_loop($text, $binding, $arrays, $tupleTables = array()) {
+	$token = $binding['npc_token'];
+	$colIdx = isset($binding['_npc_col']) ? $binding['_npc_col'] : null;
+	$offset = isset($binding['_match_offset']) ? (int)$binding['_match_offset'] : 0;
+	$windowStart = max(0, $offset - 1200);
+	$window = substr($text, $windowStart, $offset - $windowStart);
+	$re = '/\bfor\s+([A-Za-z_][A-Za-z0-9_]*)\s*,\s*' . preg_quote($token, '/') . '\s+in\s+i?pairs\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)/i';
+	if (!preg_match_all($re, $window, $m, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
+		return null;
+	}
+	$last = $m[count($m) - 1];
+	$keyVar = $last[1][0];
+	$arrName = $last[2][0];
+	$loopTail = substr($window, $last[0][1] + strlen($last[0][0]));
+	$ids = array();
+	if ($colIdx !== null) {
+		if (!isset($tupleTables[$arrName]) || count($tupleTables[$arrName]['rows']) === 0) {
+			return null;
+		}
+		$seen = array();
+		foreach ($tupleTables[$arrName]['rows'] as $row) {
+			if (isset($row[$colIdx]) && is_int($row[$colIdx]) && $row[$colIdx] >= 1000 && !isset($seen[$row[$colIdx]])) {
+				$seen[$row[$colIdx]] = true;
+				$ids[] = (int)$row[$colIdx];
+			}
+		}
+	} else {
+		if (!isset($arrays[$arrName]) || count($arrays[$arrName]) === 0) {
+			return null;
+		}
+		$ids = $arrays[$arrName];
+	}
+	if (count($ids) === 0) {
+		return null;
+	}
+	// Respect simple loop-index split: if ( i < N ) then ... else ...
+	if ($keyVar !== '_' && preg_match('/\bif\s*\(?\s*' . preg_quote($keyVar, '/') . '\s*(<=?)\s*(\d+)\s*\)?\s*then\b(.*)$/is', $loopTail, $gm)) {
+		$cmp = $gm[1];
+		$lim = (int)$gm[2];
+		$afterThen = $gm[3];
+		$cutoff = ($cmp === '<') ? ($lim - 1) : $lim; // 1-based Lua index count for then-branch
+		if (!preg_match('/\bend\b/i', $afterThen)) {
+			if (preg_match('/\belse\b/i', $afterThen)) {
+				$ids = array_slice($ids, max(0, $cutoff));
+			} else {
+				$ids = array_slice($ids, 0, max(0, $cutoff));
+			}
+		}
+	}
+	if (count($ids) === 0) {
+		return null;
+	}
+	$out = array();
+	foreach ($ids as $id) {
+		$b = $binding;
+		$b['npc_id'] = (int)$id;
+		unset($b['_match_offset'], $b['_npc_col']);
+		$out[] = $b;
+	}
+	return $out;
+}
+
+/**
  * Parse spawn2/unique_spawn calls from lines into death-spawn edge records.
  * Resolves literal or local-const NPC ids; keeps coords only when numeric.
  * $sourceNpcId null = classic handler (importer attributes to stem NPC).
  */
+/**
+ * Resolve eq.ChooseRandom(a, b, …) args to literal/local-const/array[N] NPC ids.
+ * Returns null when any arg is non-resolvable (caller treats as dynamic).
+ */
+function resolve_choose_random_npc_ids($argList, $locals, $flatArrays = array()) {
+	$parts = preg_split('/\s*,\s*/', trim($argList));
+	if ($parts === false || count($parts) === 0) {
+		return null;
+	}
+	$ids = array();
+	$seen = array();
+	foreach ($parts as $part) {
+		$part = trim($part);
+		if ($part === '') {
+			return null;
+		}
+		$v = resolve_lua_int_token($part, $locals);
+		if ($v === null && preg_match('/^([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*(\d+)\s*\]$/', $part, $am)) {
+			$arrName = $am[1];
+			$idx = (int)$am[2] - 1;
+			if (isset($flatArrays[$arrName][$idx])) {
+				$v = (int)$flatArrays[$arrName][$idx];
+			}
+		}
+		if ($v === null || $v <= 0) {
+			return null;
+		}
+		if (!isset($seen[$v])) {
+			$seen[$v] = true;
+			$ids[] = $v;
+		}
+	}
+	return count($ids) > 0 ? $ids : null;
+}
+
 function extract_spawn_calls_as_death_edges($lines, $rel, $locals, $lineOffset, $eventKind, $sourceNpcId, &$hints = null) {
 	$out = array();
 	$n = count($lines);
@@ -328,13 +842,44 @@ function extract_spawn_calls_as_death_edges($lines, $rel, $locals, $lineOffset, 
 			continue;
 		}
 		$lineNo = $i + 1 + $lineOffset;
-		if (preg_match('/\b(?:eq\.|quest::)(?:spawn2|unique_spawn)\s*\(\s*(?:eq\.)?ChooseRandom\s*\(/i', $line)
-			|| preg_match('/\b(?:eq\.|quest::)(?:spawn2|unique_spawn)\s*\(\s*[^,\)]*math\.random/i', $line)) {
+		if (preg_match('/\b(?:eq\.|quest::)(?:spawn2|unique_spawn)\s*\(\s*[^,\)]*math\.random/i', $line)) {
 			if (is_array($hints)) {
 				$hints[] = array(
 					'kind' => 'dynamic_death_spawn',
 					'line_no' => $lineNo,
 					'script_file' => $rel,
+				);
+			}
+			continue;
+		}
+		if (preg_match('/\b(?:eq\.|quest::)(spawn2|unique_spawn)\s*\(\s*(?:eq\.)?ChooseRandom\s*\(\s*([^)]*)\s*\)\s*,/i', $line, $crm)) {
+			$callKind = strtolower($crm[1]);
+			$candidateIds = resolve_choose_random_npc_ids($crm[2], $locals);
+			if ($candidateIds === null) {
+				if (is_array($hints)) {
+					$hints[] = array(
+						'kind' => 'dynamic_death_spawn',
+						'line_no' => $lineNo,
+						'script_file' => $rel,
+						'detail' => 'ChooseRandom',
+					);
+				}
+				continue;
+			}
+			foreach ($candidateIds as $spawnedId) {
+				$out[] = array(
+					'source_npc_id' => $sourceNpcId,
+					'spawned_npc_id' => $spawnedId,
+					'call_kind' => $callKind,
+					'event_kind' => $eventKind,
+					'x' => null,
+					'y' => null,
+					'z' => null,
+					'heading' => null,
+					'coords_dynamic' => true,
+					'choose_random_candidate' => true,
+					'script_file' => $rel,
+					'line_no' => $lineNo,
 				);
 			}
 			continue;
@@ -403,7 +948,73 @@ function extract_spawn_calls_as_death_edges($lines, $rel, $locals, $lineOffset, 
 }
 
 /**
- * Death→spawn edges from classic event_death(_complete) and named
+ * One-level helper call-graph: death body calls Helper(args) whose body has spawn2/unique_spawn.
+ * Used when the death handler itself has no direct spawn calls (e.g. ActivateAvatar).
+ */
+function extract_helper_call_death_edges($bodyText, $fullText, $locals, $rel, $lineOffset, $eventKind, $sourceNpcId, &$hints = null) {
+	$out = array();
+	$skip = array(
+		'function' => true, 'if' => true, 'for' => true, 'while' => true, 'repeat' => true,
+		'pairs' => true, 'ipairs' => true, 'tonumber' => true, 'tostring' => true,
+		'type' => true, 'print' => true, 'require' => true, 'select' => true,
+		'assert' => true, 'error' => true, 'pcall' => true, 'xpcall' => true,
+	);
+	if (!preg_match_all('/(?<![.\w])([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)/', $bodyText, $matches, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
+		return $out;
+	}
+	foreach ($matches as $m) {
+		$fname = $m[1][0];
+		if (isset($skip[strtolower($fname)])) {
+			continue;
+		}
+		$fnRe = '/\bfunction\s+' . preg_quote($fname, '/') . '\s*\(/i';
+		if (!preg_match($fnRe, $fullText, $fm, PREG_OFFSET_CAPTURE)) {
+			continue;
+		}
+		$bodyInfo = extract_lua_function_body_at($fullText, $fm[0][1]);
+		if ($bodyInfo === null) {
+			continue;
+		}
+		$params = extract_lua_param_names($fullText, $bodyInfo[3], $bodyInfo[4]);
+		$argParts = preg_split('/\s*,\s*/', trim($m[2][0]));
+		if ($argParts === false) {
+			$argParts = array();
+		}
+		$bound = $locals;
+		for ($pi = 0; $pi < count($params); $pi++) {
+			if ($params[$pi] === null || !isset($argParts[$pi])) {
+				continue;
+			}
+			$v = resolve_lua_int_token($argParts[$pi], $locals);
+			if ($v !== null) {
+				$bound[$params[$pi]] = $v;
+			}
+		}
+		$helperLines = explode("\n", $bodyInfo[0]);
+		$helperOffset = lua_offset_to_line($fullText, $bodyInfo[1]) - 1;
+		$callLine = $lineOffset + lua_offset_to_line($bodyText, $m[0][1]);
+		foreach (extract_spawn_calls_as_death_edges($helperLines, $rel, $bound, $helperOffset, $eventKind, $sourceNpcId, $hints) as $edge) {
+			$edge['via_helper'] = $fname;
+			$edge['line_no'] = $callLine;
+			$out[] = $edge;
+		}
+	}
+	return $out;
+}
+
+/**
+ * Collect death→spawn edges from a callback body (direct spawns, else one-level helpers).
+ */
+function death_edges_from_callback_body($bodyLines, $bodyText, $fullText, $locals, $rel, $lineOffset, $eventKind, $sourceNpcId, &$hints = null) {
+	$direct = extract_spawn_calls_as_death_edges($bodyLines, $rel, $locals, $lineOffset, $eventKind, $sourceNpcId, $hints);
+	if (count($direct) > 0) {
+		return $direct;
+	}
+	return extract_helper_call_death_edges($bodyText, $fullText, $locals, $rel, $lineOffset, $eventKind, $sourceNpcId, $hints);
+}
+
+/**
+ * Death→spawn edges from classic event_death(_complete) and named/inline
  * Event.death / Event.death_complete register_npc_event callbacks.
  */
 function extract_death_spawn_edges($text, $rel, &$hints = null) {
@@ -418,7 +1029,8 @@ function extract_death_spawn_edges($text, $rel, &$hints = null) {
 		if (count($bodyLines) === 0) {
 			continue;
 		}
-		foreach (extract_spawn_calls_as_death_edges($bodyLines, $rel, $locals, $start, $eventKind, null, $hints) as $edge) {
+		$bodyText = implode("\n", $bodyLines);
+		foreach (death_edges_from_callback_body($bodyLines, $bodyText, $text, $locals, $rel, $start, $eventKind, null, $hints) as $edge) {
 			$out[] = $edge;
 		}
 	}
@@ -441,8 +1053,17 @@ function extract_death_spawn_edges($text, $rel, &$hints = null) {
 			}
 			continue;
 		}
+		$eventKind = ($ev === 'death_complete') ? 'death_complete' : 'death';
+		$sourceNpcId = (int)$b['npc_id'];
+		if (!empty($b['inline_body'])) {
+			$bodyLines = explode("\n", $b['inline_body']);
+			$lineOffset = lua_offset_to_line($text, (int)$b['inline_body_start']) - 1;
+			foreach (death_edges_from_callback_body($bodyLines, $b['inline_body'], $text, $locals, $rel, $lineOffset, $eventKind, $sourceNpcId, $hints) as $edge) {
+				$out[] = $edge;
+			}
+			continue;
+		}
 		if ($b['callback'] === null || $b['callback'] === '') {
-			// Inline / anonymous death handlers are not extracted.
 			if (is_array($hints)) {
 				$hints[] = array(
 					'kind' => 'inline_death_handler',
@@ -460,7 +1081,7 @@ function extract_death_spawn_edges($text, $rel, &$hints = null) {
 			} else {
 				$bodyLines = explode("\n", $bodyInfo[0]);
 				$lineOffset = lua_offset_to_line($text, $bodyInfo[1]) - 1;
-				$callbackCache[$cb] = array($bodyLines, $lineOffset);
+				$callbackCache[$cb] = array($bodyLines, $lineOffset, $bodyInfo[0]);
 			}
 		}
 		if ($callbackCache[$cb] === false) {
@@ -474,9 +1095,8 @@ function extract_death_spawn_edges($text, $rel, &$hints = null) {
 			}
 			continue;
 		}
-		list($bodyLines, $lineOffset) = $callbackCache[$cb];
-		$eventKind = ($ev === 'death_complete') ? 'death_complete' : 'death';
-		foreach (extract_spawn_calls_as_death_edges($bodyLines, $rel, $locals, $lineOffset, $eventKind, (int)$b['npc_id'], $hints) as $edge) {
+		list($bodyLines, $lineOffset, $bodyText) = $callbackCache[$cb];
+		foreach (death_edges_from_callback_body($bodyLines, $bodyText, $text, $locals, $rel, $lineOffset, $eventKind, $sourceNpcId, $hints) as $edge) {
 			$out[] = $edge;
 		}
 	}
@@ -494,7 +1114,8 @@ function extract_literal_quest_spawns($text, $rel) {
 	$lines = explode("\n", $text);
 	$out = array();
 	$seen = array();
-	$re = '/\b(?:eq\.|quest::)(spawn2|unique_spawn)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*,\s*[^,]+,\s*[^,]+,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)(?:\s*,\s*(-?\d+(?:\.\d+)?))?/i';
+	// Capture 2nd arg (pathgrid) when literal/local-const; dynamic grids stay 0.
+	$re = '/\b(?:eq\.|quest::)(spawn2|unique_spawn)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*,\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*,\s*[^,]+\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)(?:\s*,\s*(-?\d+(?:\.\d+)?))?/i';
 	foreach ($lines as $i => $line) {
 		if (!preg_match_all($re, $line, $matches, PREG_SET_ORDER)) {
 			continue;
@@ -512,12 +1133,34 @@ function extract_literal_quest_spawns($text, $rel) {
 			if ($npcId <= 0) {
 				continue;
 			}
-			$x = (float)$m[3];
-			$y = (float)$m[4];
-			$z = (float)$m[5];
-			$heading = isset($m[6]) && $m[6] !== '' ? (float)$m[6] : 0.0;
+			$pathgrid = 0;
+			$gridTok = $m[3];
+			if (ctype_digit($gridTok)) {
+				$pathgrid = (int)$gridTok;
+			} elseif (isset($locals[$gridTok])) {
+				$pathgrid = (int)$locals[$gridTok];
+			}
+			if ($pathgrid < 0) {
+				$pathgrid = 0;
+			}
+			$x = (float)$m[4];
+			$y = (float)$m[5];
+			$z = (float)$m[6];
+			$heading = isset($m[7]) && $m[7] !== '' ? (float)$m[7] : 0.0;
 			$key = $npcId . '|' . $x . '|' . $y . '|' . $z;
 			if (isset($seen[$key])) {
+				// Prefer a known pathgrid when upgrading a prior zero.
+				if ($pathgrid > 0) {
+					foreach ($out as &$prev) {
+						if ((int)$prev['npc_id'] === $npcId
+							&& (float)$prev['x'] == $x && (float)$prev['y'] == $y && (float)$prev['z'] == $z
+							&& (int)$prev['pathgrid'] === 0) {
+							$prev['pathgrid'] = $pathgrid;
+							break;
+						}
+					}
+					unset($prev);
+				}
 				continue;
 			}
 			$seen[$key] = true;
@@ -527,9 +1170,12 @@ function extract_literal_quest_spawns($text, $rel) {
 				'y' => $y,
 				'z' => $z,
 				'heading' => $heading,
+				'pathgrid' => $pathgrid,
 				'script_file' => $rel,
 				'line_no' => $i + 1,
 				'call_kind' => $callKind,
+				'source_npc_id' => 0,
+				'event_kind' => '',
 			);
 		}
 	}
@@ -537,35 +1183,690 @@ function extract_literal_quest_spawns($text, $rel) {
 }
 
 /**
- * Parse eq.register_npc_event bindings.
- * Returns list of {event, npc_id|null, npc_token, callback|null, line_no}.
+ * Split a balanced (...) call's top-level comma-separated arguments.
+ */
+function lua_split_top_level_args($argText) {
+	$parts = array();
+	$len = strlen($argText);
+	$start = 0;
+	$depth = 0;
+	for ($i = 0; $i < $len; $i++) {
+		$ch = $argText[$i];
+		if ($ch === '"' || $ch === "'") {
+			$q = $ch;
+			$i++;
+			while ($i < $len) {
+				if ($argText[$i] === '\\') {
+					$i++;
+				} elseif ($argText[$i] === $q) {
+					break;
+				}
+				$i++;
+			}
+			continue;
+		}
+		if ($ch === '(' || $ch === '{' || $ch === '[') {
+			$depth++;
+		} elseif ($ch === ')' || $ch === '}' || $ch === ']') {
+			$depth--;
+		} elseif ($ch === ',' && $depth === 0) {
+			$parts[] = trim(substr($argText, $start, $i - $start));
+			$start = $i + 1;
+		}
+	}
+	$tail = trim(substr($argText, $start));
+	if ($tail !== '') {
+		$parts[] = $tail;
+	}
+	return $parts;
+}
+
+/**
+ * Resolve a spawn2 X or Y expression to a literal [min, max] range when it is
+ * math.random(a, b) inline or via a preceding local variable assignment.
+ * Rejects relative offsets like e.self:GetX() + math.random(-30, 30).
+ */
+function lua_resolve_random_coord_range($expr, $lines, $lineIdx) {
+	$expr = trim((string)$expr);
+	if ($expr === '') {
+		return null;
+	}
+	if (preg_match('/^math\.random\s*\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)$/i', $expr, $m)) {
+		$a = (float)$m[1];
+		$b = (float)$m[2];
+		return array(min($a, $b), max($a, $b));
+	}
+	if (!preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $expr)) {
+		return null;
+	}
+	$qVar = preg_quote($expr, '/');
+	$minIdx = max(0, $lineIdx - 20);
+	for ($j = $lineIdx - 1; $j >= $minIdx; $j--) {
+		$ln = trim($lines[$j]);
+		if (preg_match('/^\s*(?:local\s+)?function\b/i', $ln)) {
+			break;
+		}
+		if (preg_match('/^\s*(?:else|elseif)\b/i', $ln)) {
+			break;
+		}
+		// Dual assignment: [local] x, y = math.random(a, b), math.random(c, d)
+		if (preg_match('/^(?:local\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*,\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*math\.random\s*\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)\s*,\s*math\.random\s*\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)\s*;?$/i', $ln, $dm)) {
+			if ($dm[1] === $expr) {
+				$a = (float)$dm[3];
+				$b = (float)$dm[4];
+				return array(min($a, $b), max($a, $b));
+			}
+			if ($dm[2] === $expr) {
+				$a = (float)$dm[5];
+				$b = (float)$dm[6];
+				return array(min($a, $b), max($a, $b));
+			}
+		}
+		// Single assignment: [local] x = math.random(a, b)
+		if (preg_match('/^(?:local\s+)?' . $qVar . '\s*=\s*math\.random\s*\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)\s*;?$/i', $ln, $sm)) {
+			$a = (float)$sm[1];
+			$b = (float)$sm[2];
+			return array(min($a, $b), max($a, $b));
+		}
+		// Any other assignment to $expr invalidates earlier random assignments
+		if (preg_match('/^(?:local\s+)?' . $qVar . '\s*=/', $ln)) {
+			return null;
+		}
+	}
+	return null;
+}
+
+/**
+ * Bounded random-area eq.spawn2 / unique_spawn calls with literal math.random(min,max) X and Y.
+ * Covers inline math.random and preceding local x/y = math.random(...) assignments.
+ * Excludes relative offsets around dynamic entities (e.g. GetX() + math.random(...)).
+ */
+function extract_bounded_quest_spawns($text, $rel) {
+	$text = lua_mask_comments($text);
+	$locals = extract_lua_local_int_consts($text);
+	$flatArrays = extract_lua_local_int_arrays($text, $locals);
+	$text = str_replace(array("\r\n", "\r"), "\n", $text);
+	$lines = explode("\n", $text);
+	$out = array();
+	$seen = array();
+	$n = count($lines);
+	for ($i = 0; $i < $n; $i++) {
+		$line = $lines[$i];
+		if (!preg_match_all('/\b(?:eq\.|quest::)(spawn2|unique_spawn)\s*\(/i', $line, $matches, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
+			continue;
+		}
+		foreach ($matches as $m) {
+			$callKind = strtolower($m[1][0]);
+			$openPos = $m[0][1] + strlen($m[0][0]) - 1;
+			$depth = 0;
+			$closePos = -1;
+			$lineLen = strlen($line);
+			for ($p = $openPos; $p < $lineLen; $p++) {
+				$ch = $line[$p];
+				if ($ch === '(') {
+					$depth++;
+				} elseif ($ch === ')') {
+					$depth--;
+					if ($depth === 0) {
+						$closePos = $p;
+						break;
+					}
+				}
+			}
+			if ($closePos <= $openPos) {
+				continue;
+			}
+			$args = lua_split_top_level_args(substr($line, $openPos + 1, $closePos - $openPos - 1));
+			if (count($args) < 5) {
+				continue;
+			}
+			$xRange = lua_resolve_random_coord_range($args[3], $lines, $i);
+			$yRange = lua_resolve_random_coord_range($args[4], $lines, $i);
+			if ($xRange === null || $yRange === null) {
+				continue;
+			}
+			if ($xRange[0] == $xRange[1] && $yRange[0] == $yRange[1]) {
+				continue;
+			}
+			$npcArg = trim($args[0]);
+			$npcIds = array();
+			if (preg_match('/^(?:eq\.)?ChooseRandom\s*\((.*)\)$/i', $npcArg, $crm)) {
+				$ids = resolve_choose_random_npc_ids($crm[1], $locals, $flatArrays);
+				if ($ids !== null) {
+					$npcIds = $ids;
+				}
+			} elseif (preg_match('/^([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*math\.random\s*\([^)]*\)\s*\]$/i', $npcArg, $mrm)) {
+				if (isset($flatArrays[$mrm[1]])) {
+					$npcIds = $flatArrays[$mrm[1]];
+				}
+			} elseif (preg_match('/^([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*(\d+)\s*\]$/', $npcArg, $am)) {
+				$idx = (int)$am[2] - 1;
+				if (isset($flatArrays[$am[1]][$idx])) {
+					$npcIds = array((int)$flatArrays[$am[1]][$idx]);
+				}
+			} else {
+				$v = resolve_lua_int_token($npcArg, $locals);
+				if ($v !== null && $v > 0) {
+					$npcIds = array((int)$v);
+				}
+			}
+			if (count($npcIds) === 0) {
+				continue;
+			}
+			$pathgrid = 0;
+			$gridTok = trim($args[1]);
+			if (ctype_digit($gridTok)) {
+				$pathgrid = (int)$gridTok;
+			} elseif (isset($locals[$gridTok])) {
+				$pathgrid = (int)$locals[$gridTok];
+			}
+			if ($pathgrid < 0) {
+				$pathgrid = 0;
+			}
+			$z = null;
+			if (isset($args[5]) && preg_match('/^-?\d+(?:\.\d+)?$/', trim($args[5]))) {
+				$z = (float)trim($args[5]);
+			}
+			foreach ($npcIds as $npcId) {
+				$npcId = (int)$npcId;
+				if ($npcId <= 0) {
+					continue;
+				}
+				$key = $npcId . '|' . $xRange[0] . '|' . $xRange[1] . '|' . $yRange[0] . '|' . $yRange[1];
+				if (isset($seen[$key])) {
+					continue;
+				}
+				$seen[$key] = true;
+				$out[] = array(
+					'npc_id' => $npcId,
+					'x' => null,
+					'y' => null,
+					'z' => $z,
+					'heading' => null,
+					'min_x' => $xRange[0],
+					'max_x' => $xRange[1],
+					'min_y' => $yRange[0],
+					'max_y' => $yRange[1],
+					'pathgrid' => $pathgrid,
+					'script_file' => $rel,
+					'line_no' => $i + 1,
+					'call_kind' => $callKind,
+					'source_npc_id' => 0,
+					'event_kind' => '',
+				);
+			}
+		}
+	}
+	return $out;
+}
+
+/** Literal x,y,z[,h[,pause]] argument group for move calls. */
+function lua_literal_xyz_move_args_regex() {
+	return '(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)(?:\s*,\s*(-?\d+(?:\.\d+)?))?(?:\s*,\s*(true|false))?';
+}
+
+/** Regex for a single literal eq.move_to / e.self:MoveTo / e.self:CastToNPC():MoveTo. */
+function lua_move_to_call_regex() {
+	$args = lua_literal_xyz_move_args_regex();
+	return '/(?:\beq\.move_to|\be\.self(?::CastToNPC\(\))?:MoveTo)\s*\(\s*' . $args . '/i';
+}
+
+/** Regex for Ident:MoveTo / Ident:CastToNPC():MoveTo with literal coords. */
+function lua_handle_move_to_call_regex() {
+	$args = lua_literal_xyz_move_args_regex();
+	return '/\b([A-Za-z_][A-Za-z0-9_]*)(?::CastToNPC\(\))?:MoveTo\s*\(\s*' . $args . '/i';
+}
+
+/**
+ * Map spawn handles to npc type ids: Ident = eq.spawn2(npcId, …) / unique_spawn.
+ * @return array map of handle => npc_id
+ */
+function lua_spawn_handle_npc_map($text) {
+	$text = lua_mask_comments($text);
+	$locals = extract_lua_local_int_consts($text);
+	$map = array();
+	$re = '/\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:eq\.|quest::)(?:spawn2|unique_spawn)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*,/i';
+	if (!preg_match_all($re, $text, $matches, PREG_SET_ORDER)) {
+		return $map;
+	}
+	foreach ($matches as $m) {
+		$handle = $m[1];
+		$tok = $m[2];
+		if (ctype_digit($tok)) {
+			$npcId = (int)$tok;
+		} elseif (isset($locals[$tok])) {
+			$npcId = (int)$locals[$tok];
+		} else {
+			continue;
+		}
+		if ($npcId > 0) {
+			$map[$handle] = $npcId;
+		}
+	}
+	return $map;
+}
+
+/**
+ * File-wide handle:MoveTo / handle:CastToNPC():MoveTo → quest_move_to rows.
+ */
+function extract_handle_move_tos($text, $rel) {
+	$handles = lua_spawn_handle_npc_map($text);
+	if (count($handles) === 0) {
+		return array();
+	}
+	$text = lua_mask_comments($text);
+	$text = str_replace(array("\r\n", "\r"), "\n", $text);
+	$lines = explode("\n", $text);
+	$out = array();
+	$re = lua_handle_move_to_call_regex();
+	foreach ($lines as $i => $line) {
+		if (!preg_match_all($re, $line, $matches, PREG_SET_ORDER)) {
+			continue;
+		}
+		foreach ($matches as $m) {
+			$ident = $m[1];
+			if (strcasecmp($ident, 'self') === 0) {
+				continue; // e.self:MoveTo handled via callback walk
+			}
+			if (!isset($handles[$ident])) {
+				continue;
+			}
+			$out[] = array(
+				'npc_id' => (int)$handles[$ident],
+				'x' => (float)$m[2],
+				'y' => (float)$m[3],
+				'z' => (float)$m[4],
+				'heading' => (isset($m[5]) && $m[5] !== '') ? (float)$m[5] : 0.0,
+				'pause' => (isset($m[6]) && strtolower($m[6]) === 'true') ? 1 : 0,
+				'timer_name' => '',
+				'choose_group' => 0,
+				'script_file' => $rel,
+				'line_no' => $i + 1,
+			);
+		}
+	}
+	return $out;
+}
+
+/**
+ * Infer timer name from a nearby `e.timer == "name"` (look back up to 20 lines).
+ */
+function lua_infer_timer_name_near($lines, $idx) {
+	$start = max(0, $idx - 20);
+	for ($i = $idx; $i >= $start; $i--) {
+		if (preg_match('/\be\.timer\s*==\s*"([^"]+)"/i', $lines[$i], $m)) {
+			return $m[1];
+		}
+	}
+	return '';
+}
+
+/**
+ * Parse move_to calls from body lines into records for $npcId.
+ * ChooseRandom(eq.move_to(...), ...) expands to one row per arm with shared choose_group.
+ */
+function move_tos_from_callback_body($bodyLines, $rel, $lineOffset, $npcId) {
+	$out = array();
+	$chooseGroup = 0;
+	$n = count($bodyLines);
+	$re = lua_move_to_call_regex();
+	for ($i = 0; $i < $n; $i++) {
+		$line = $bodyLines[$i];
+		$lineNo = $i + 1 + $lineOffset;
+		$timerName = lua_infer_timer_name_near($bodyLines, $i);
+
+		if (preg_match('/\beq\.ChooseRandom\s*\(/i', $line) && preg_match('/\beq\.move_to\s*\(/i', $line)) {
+			$chooseGroup++;
+			if (!preg_match_all($re, $line, $matches, PREG_SET_ORDER)) {
+				continue;
+			}
+			foreach ($matches as $m) {
+				$out[] = array(
+					'npc_id' => (int)$npcId,
+					'x' => (float)$m[1],
+					'y' => (float)$m[2],
+					'z' => (float)$m[3],
+					'heading' => (isset($m[4]) && $m[4] !== '') ? (float)$m[4] : 0.0,
+					'pause' => (isset($m[5]) && strtolower($m[5]) === 'true') ? 1 : 0,
+					'timer_name' => $timerName,
+					'choose_group' => $chooseGroup,
+					'script_file' => $rel,
+					'line_no' => $lineNo,
+				);
+			}
+			continue;
+		}
+
+		if (!preg_match_all($re, $line, $matches, PREG_SET_ORDER)) {
+			continue;
+		}
+		foreach ($matches as $m) {
+			$out[] = array(
+				'npc_id' => (int)$npcId,
+				'x' => (float)$m[1],
+				'y' => (float)$m[2],
+				'z' => (float)$m[3],
+				'heading' => (isset($m[4]) && $m[4] !== '') ? (float)$m[4] : 0.0,
+				'pause' => (isset($m[5]) && strtolower($m[5]) === 'true') ? 1 : 0,
+				'timer_name' => $timerName,
+				'choose_group' => 0,
+				'script_file' => $rel,
+				'line_no' => $lineNo,
+			);
+		}
+	}
+	return $out;
+}
+
+/**
+ * Parse literal eq.set_timer("name", ms) from body lines.
+ */
+function timers_from_callback_body($bodyLines, $rel, $lineOffset, $npcId) {
+	$out = array();
+	$n = count($bodyLines);
+	for ($i = 0; $i < $n; $i++) {
+		if (!preg_match_all('/\beq\.set_timer\s*\(\s*"([^"]+)"\s*,\s*(\d+)\s*\)/i', $bodyLines[$i], $matches, PREG_SET_ORDER)) {
+			continue;
+		}
+		foreach ($matches as $m) {
+			$out[] = array(
+				'npc_id' => (int)$npcId,
+				'timer_name' => $m[1],
+				'duration_ms' => (int)$m[2],
+				'script_file' => $rel,
+				'line_no' => $i + 1 + $lineOffset,
+			);
+		}
+	}
+	return $out;
+}
+
+/**
+ * Walk classic event_* and register_npc_event bodies for move_to + set_timer.
+ * Events: timer, spawn, combat, waypoint_arrive/depart (Ring-style pathing/depop).
+ * Also file-wide handle:CastToNPC():MoveTo via spawn2 assignments.
+ * Classic bodies use $stemNpcId when non-null; otherwise only named bindings.
+ *
+ * @return array{move_tos: array, timers: array}
+ */
+function extract_move_to_and_timers($text, $rel, $stemNpcId = null) {
+	$raw = $text;
+	$text = lua_mask_comments($text);
+	$text = str_replace(array("\r\n", "\r"), "\n", $text);
+	$lines = explode("\n", $text);
+	$moveTos = array();
+	$timers = array();
+	$seenMove = array();
+	$seenTimer = array();
+
+	$addMoves = function ($rows) use (&$moveTos, &$seenMove) {
+		foreach ($rows as $row) {
+			$key = $row['npc_id'] . '|' . $row['x'] . '|' . $row['y'] . '|' . $row['z'] . '|' . $row['choose_group'] . '|' . $row['line_no'];
+			if (isset($seenMove[$key])) {
+				continue;
+			}
+			$seenMove[$key] = true;
+			$moveTos[] = $row;
+		}
+	};
+	$addTimers = function ($rows) use (&$timers, &$seenTimer) {
+		foreach ($rows as $row) {
+			$key = $row['npc_id'] . '|' . $row['timer_name'] . '|' . $row['duration_ms'] . '|' . $row['line_no'];
+			if (isset($seenTimer[$key])) {
+				continue;
+			}
+			$seenTimer[$key] = true;
+			$timers[] = $row;
+		}
+	};
+
+	if ($stemNpcId !== null && (int)$stemNpcId > 0) {
+		foreach (array('event_timer', 'event_spawn', 'event_combat', 'event_waypoint_arrive', 'event_waypoint_depart') as $fn) {
+			list($bodyLines, $start) = extract_named_event_body_lines($lines, $fn);
+			if (count($bodyLines) === 0) {
+				continue;
+			}
+			$addMoves(move_tos_from_callback_body($bodyLines, $rel, $start, (int)$stemNpcId));
+			$addTimers(timers_from_callback_body($bodyLines, $rel, $start, (int)$stemNpcId));
+		}
+	}
+
+	$bindings = extract_npc_event_bindings($text);
+	$callbackCache = array();
+	$wanted = array(
+		'timer' => true,
+		'spawn' => true,
+		'combat' => true,
+		'waypoint_arrive' => true,
+		'waypoint_depart' => true,
+	);
+	foreach ($bindings as $b) {
+		if (!isset($wanted[$b['event']]) || $b['npc_id'] === null) {
+			continue;
+		}
+		$npcId = (int)$b['npc_id'];
+		if (!empty($b['inline_body'])) {
+			$bodyLines = explode("\n", $b['inline_body']);
+			$lineOffset = lua_offset_to_line($text, (int)$b['inline_body_start']) - 1;
+			$addMoves(move_tos_from_callback_body($bodyLines, $rel, $lineOffset, $npcId));
+			$addTimers(timers_from_callback_body($bodyLines, $rel, $lineOffset, $npcId));
+			continue;
+		}
+		if ($b['callback'] === null || $b['callback'] === '') {
+			continue;
+		}
+		$cb = $b['callback'];
+		if (!array_key_exists($cb, $callbackCache)) {
+			$bodyInfo = extract_lua_function_body($text, $cb);
+			if ($bodyInfo === null) {
+				$callbackCache[$cb] = false;
+			} else {
+				$bodyLines = explode("\n", $bodyInfo[0]);
+				$lineOffset = lua_offset_to_line($text, $bodyInfo[1]) - 1;
+				$callbackCache[$cb] = array($bodyLines, $lineOffset);
+			}
+		}
+		if ($callbackCache[$cb] === false) {
+			continue;
+		}
+		list($bodyLines, $lineOffset) = $callbackCache[$cb];
+		$addMoves(move_tos_from_callback_body($bodyLines, $rel, $lineOffset, $npcId));
+		$addTimers(timers_from_callback_body($bodyLines, $rel, $lineOffset, $npcId));
+	}
+
+	// Helpers like FirstMove(RArcher00:CastToNPC():MoveTo) — file-wide handle scan.
+	$addMoves(extract_handle_move_tos($raw, $rel));
+
+	return array('move_tos' => $moveTos, 'timers' => $timers);
+}
+
+/**
+ * Spawn2/unique_spawn calls inside a line range (trade/say branch).
+ * Literal x,y,z kept; dynamic coords (GetX etc.) stored as null (still linked by npc_id).
+ */
+function extract_literal_spawns_from_lines($lines, $rel, $lineOffset, $locals = array()) {
+	$out = array();
+	$reLit = '/\b(?:eq\.|quest::)(spawn2|unique_spawn)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*,\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*,\s*[^,]+\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)(?:\s*,\s*(-?\d+(?:\.\d+)?))?/i';
+	$reNpc = '/\b(?:eq\.|quest::)(spawn2|unique_spawn)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*,/i';
+	$n = count($lines);
+	for ($i = 0; $i < $n; $i++) {
+		$line = $lines[$i];
+		if (!preg_match('/\b(?:eq\.|quest::)(spawn2|unique_spawn)\s*\(/i', $line)) {
+			continue;
+		}
+		// Prefer full literal-coord matches on the line.
+		$matchedSpans = array();
+		if (preg_match_all($reLit, $line, $matches, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
+			foreach ($matches as $m) {
+				$first = $m[2][0];
+				if (ctype_digit($first)) {
+					$npcId = (int)$first;
+				} elseif (isset($locals[$first])) {
+					$npcId = (int)$locals[$first];
+				} else {
+					continue;
+				}
+				if ($npcId <= 0) {
+					continue;
+				}
+				$pathgrid = 0;
+				$gridTok = $m[3][0];
+				if (ctype_digit($gridTok)) {
+					$pathgrid = (int)$gridTok;
+				} elseif (isset($locals[$gridTok])) {
+					$pathgrid = (int)$locals[$gridTok];
+				}
+				if ($pathgrid < 0) {
+					$pathgrid = 0;
+				}
+				$matchedSpans[] = array($m[0][1], $m[0][1] + strlen($m[0][0]));
+				$out[] = array(
+					'npc_id' => $npcId,
+					'x' => (float)$m[4][0],
+					'y' => (float)$m[5][0],
+					'z' => (float)$m[6][0],
+					'heading' => (isset($m[7][0]) && $m[7][0] !== '') ? (float)$m[7][0] : 0.0,
+					'pathgrid' => $pathgrid,
+					'coords_dynamic' => false,
+					'script_file' => $rel,
+					'line_no' => $i + 1 + $lineOffset,
+					'call_kind' => strtolower($m[1][0]),
+					'source_npc_id' => 0,
+					'event_kind' => '',
+				);
+			}
+		}
+		// Dynamic-coord calls: resolve npc id only (null x/y/z).
+		if (preg_match_all($reNpc, $line, $dynMatches, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
+			foreach ($dynMatches as $m) {
+				$start = $m[0][1];
+				$end = $start + strlen($m[0][0]);
+				$covered = false;
+				foreach ($matchedSpans as $span) {
+					if ($start >= $span[0] && $start < $span[1]) {
+						$covered = true;
+						break;
+					}
+				}
+				if ($covered) {
+					continue;
+				}
+				$first = $m[2][0];
+				if (ctype_digit($first)) {
+					$npcId = (int)$first;
+				} elseif (isset($locals[$first])) {
+					$npcId = (int)$locals[$first];
+				} else {
+					continue;
+				}
+				if ($npcId <= 0) {
+					continue;
+				}
+				$out[] = array(
+					'npc_id' => $npcId,
+					'x' => null,
+					'y' => null,
+					'z' => null,
+					'heading' => null,
+					'pathgrid' => 0,
+					'coords_dynamic' => true,
+					'script_file' => $rel,
+					'line_no' => $i + 1 + $lineOffset,
+					'call_kind' => strtolower($m[1][0]),
+					'source_npc_id' => 0,
+					'event_kind' => '',
+				);
+			}
+		}
+	}
+	return $out;
+}
+
+/**
+ * Parse eq.register_npc_event bindings (named callbacks and inline function(...)).
+ * Returns list of {event, npc_id|null, npc_token, callback|null, inline_body|null, inline_body_start|null, line_no}.
+ * Loop vars over local int arrays (for _, id in ipairs(T)) expand to one binding per id.
  */
 function extract_npc_event_bindings($text) {
 	$text = lua_mask_comments($text);
 	$locals = extract_lua_local_int_consts($text);
+	$arrays = extract_lua_local_int_arrays($text, $locals);
+	$tupleTables = extract_lua_tuple_tables($text, $locals);
 	$text = str_replace(array("\r\n", "\r"), "\n", $text);
 	$out = array();
-	$re = '/\beq\.register_npc_event\s*\(\s*[^,]+,\s*Event\.([A-Za-z_][A-Za-z0-9_]*)\s*,\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*(?:,\s*([A-Za-z_][A-Za-z0-9_]*))?\s*\)/i';
+	$re = '/\beq\.register_npc_event\s*\(\s*(?:"([^"]+)"|\'([^\']+)\'|([^,\s]+))\s*,\s*Event\.([A-Za-z_][A-Za-z0-9_]*)\s*,\s*([A-Za-z_][A-Za-z0-9_]*|\d+)(?:\s*\[\s*(\d+)\s*\])?\s*/i';
 	if (!preg_match_all($re, $text, $matches, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
 		return $out;
 	}
+	$len = strlen($text);
 	foreach ($matches as $m) {
-		$event = strtolower($m[1][0]);
-		$token = $m[2][0];
-		$npcId = null;
-		if (ctype_digit($token)) {
-			$npcId = (int)$token;
-		} elseif (isset($locals[$token])) {
-			$npcId = $locals[$token];
+		$encounter = '';
+		if ($m[1][0] !== '') {
+			$encounter = $m[1][0];
+		} elseif ($m[2][0] !== '') {
+			$encounter = $m[2][0];
+		} elseif ($m[3][0] !== '') {
+			$encounter = $m[3][0];
 		}
-		$callback = isset($m[3]) && $m[3][0] !== '' ? $m[3][0] : null;
-		$out[] = array(
+		$event = strtolower($m[4][0]);
+		$token = $m[5][0];
+		$colIdx = (isset($m[6][0]) && $m[6][0] !== '') ? (int)$m[6][0] : null;
+		$matchStart = $m[0][1];
+		$i = $matchStart + strlen($m[0][0]);
+		$npcId = null;
+		if ($colIdx === null) {
+			if (ctype_digit($token)) {
+				$npcId = (int)$token;
+			} elseif (isset($locals[$token])) {
+				$npcId = $locals[$token];
+			}
+		} elseif (isset($arrays[$token][$colIdx - 1])) {
+			$npcId = (int)$arrays[$token][$colIdx - 1];
+		}
+		$callback = null;
+		$inlineBody = null;
+		$inlineBodyStart = null;
+		while ($i < $len && ctype_space($text[$i])) {
+			$i++;
+		}
+		if ($i < $len && $text[$i] === ',') {
+			$i++;
+			while ($i < $len && ctype_space($text[$i])) {
+				$i++;
+			}
+			if (preg_match('/\Gfunction\b/i', $text, $fm, 0, $i)) {
+				$bodyInfo = extract_lua_function_body_at($text, $i);
+				if ($bodyInfo !== null) {
+					$inlineBody = $bodyInfo[0];
+					$inlineBodyStart = $bodyInfo[1];
+				}
+			} elseif (preg_match('/\G([A-Za-z_][A-Za-z0-9_]*)/', $text, $nm, 0, $i)) {
+				$callback = $nm[1];
+			}
+		}
+		$binding = array(
+			'encounter' => $encounter,
 			'event' => $event,
 			'npc_id' => $npcId,
 			'npc_token' => $token,
 			'callback' => $callback,
-			'line_no' => lua_offset_to_line($text, $m[0][1]),
+			'inline_body' => $inlineBody,
+			'inline_body_start' => $inlineBodyStart,
+			'line_no' => lua_offset_to_line($text, $matchStart),
+			'_match_offset' => $matchStart,
+			'_npc_col' => $colIdx,
 		);
+		if ($npcId === null && preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $token)) {
+			$expanded = expand_binding_from_ipairs_loop($text, $binding, $arrays, $tupleTables);
+			if ($expanded !== null) {
+				foreach ($expanded as $eb) {
+					$out[] = $eb;
+				}
+				continue;
+			}
+		}
+		unset($binding['_match_offset'], $binding['_npc_col']);
+		$out[] = $binding;
 	}
 	return $out;
 }
@@ -891,7 +2192,9 @@ function append_extracted_trade(&$result, $lines, $rel, $lineNo, $branchStart, $
 	if (isset($result['_locals']) && is_array($result['_locals'])) {
 		$locals = $result['_locals'];
 	}
+	$branchLines = array();
 	for ($j = $branchStart; $j <= $lim; $j++) {
+		$branchLines[] = $lines[$j];
 		if (preg_match_all('/e\.other:Faction\s*\(\s*e\.self\s*,\s*(\d+)\s*,\s*(-?\d+)/i', $lines[$j], $fm, PREG_SET_ORDER)) {
 			foreach ($fm as $hit) {
 				$localHits[] = array(
@@ -923,6 +2226,23 @@ function append_extracted_trade(&$result, $lines, $rel, $lineNo, $branchStart, $
 			'script_file' => $rel,
 		);
 	}
+	$spawns = extract_literal_spawns_from_lines($branchLines, $rel, $branchStart, $locals);
+	if (count($spawns) > 0) {
+		$spawnIds = array();
+		foreach ($spawns as $sp) {
+			$nid = (int)$sp['npc_id'];
+			if ($nid > 0) {
+				$spawnIds[$nid] = true;
+			}
+		}
+		$idList = array_keys($spawnIds);
+		sort($idList, SORT_NUMERIC);
+		if (count($idList) === 1) {
+			$effectNotes[] = 'spawns npc ' . $idList[0];
+		} elseif (count($idList) > 1) {
+			$effectNotes[] = 'spawns npcs ' . implode(', ', $idList);
+		}
+	}
 	$result['trades'][] = array(
 		'line_no' => $lineNo,
 		'script_file' => $rel,
@@ -931,6 +2251,7 @@ function append_extracted_trade(&$result, $lines, $rel, $lineNo, $branchStart, $
 		'reward' => $reward,
 		'faction_hits' => $localHits,
 		'effect_notes' => implode('; ', $effectNotes),
+		'spawns' => $spawns,
 	);
 }
 
@@ -966,6 +2287,9 @@ function extract_trades_from_lines(&$bucket, $lines, $rel, $lineOffset = 0) {
 			}
 			// Temporary result for append_extracted_trade line numbers
 			$tmp = array('trades' => array(), 'unsupported_hints' => array());
+			if (isset($bucket['_locals']) && is_array($bucket['_locals'])) {
+				$tmp['_locals'] = $bucket['_locals'];
+			}
 			append_extracted_trade($tmp, $lines, $rel, $i + 1, $i, $giveIds, $giveCurrency);
 			foreach ($tmp['unsupported_hints'] as $h) {
 				$h['line_no'] = $h['line_no'] + $lineOffset;
@@ -977,6 +2301,12 @@ function extract_trades_from_lines(&$bucket, $lines, $rel, $lineOffset = 0) {
 					$fh['line_no'] = $fh['line_no'] + $lineOffset;
 				}
 				unset($fh);
+				if (!empty($t['spawns'])) {
+					foreach ($t['spawns'] as &$sp) {
+						$sp['line_no'] = $sp['line_no'] + $lineOffset;
+					}
+					unset($sp);
+				}
 				$bucket['trades'][] = $t;
 			}
 			continue;
@@ -1008,6 +2338,9 @@ function extract_trades_from_lines(&$bucket, $lines, $rel, $lineOffset = 0) {
 		}
 		$branchStart = count_handed_reward_branch_start($lines, $i);
 		$tmp = array('trades' => array(), 'unsupported_hints' => array());
+		if (isset($bucket['_locals']) && is_array($bucket['_locals'])) {
+			$tmp['_locals'] = $bucket['_locals'];
+		}
 		append_extracted_trade($tmp, $lines, $rel, $i + 1, $branchStart, $giveIds, $emptyCurrency);
 		foreach ($tmp['unsupported_hints'] as $h) {
 			$h['line_no'] = $h['line_no'] + $lineOffset;
@@ -1019,6 +2352,12 @@ function extract_trades_from_lines(&$bucket, $lines, $rel, $lineOffset = 0) {
 				$fh['line_no'] = $fh['line_no'] + $lineOffset;
 			}
 			unset($fh);
+			if (!empty($t['spawns'])) {
+				foreach ($t['spawns'] as &$sp) {
+					$sp['line_no'] = $sp['line_no'] + $lineOffset;
+				}
+				unset($sp);
+			}
 			$bucket['trades'][] = $t;
 		}
 	}
@@ -1255,18 +2594,29 @@ function parse_lua_file($path, $rel) {
 	return parse_lua_text($raw, $rel);
 }
 
-/** Optional raw encounter overlays (Sirran timer/combat notes). */
+/** Optional raw encounter overlays (Sirran, potimeb phases, fungusgrove Callers). */
 function apply_manual_quest_overlays(&$parsed, $rel) {
 	static $loaded = false;
 	if (!$loaded) {
-		$manual = dirname(__FILE__) . '/manual_sirran.php';
-		if (is_file($manual)) {
-			require_once $manual;
+		foreach (array('manual_sirran.php', 'manual_potimeb.php', 'manual_callers.php', 'manual_waves.php') as $file) {
+			$manual = dirname(__FILE__) . '/' . $file;
+			if (is_file($manual)) {
+				require_once $manual;
+			}
 		}
 		$loaded = true;
 	}
 	if (function_exists('apply_sirran_airplane_manual_overlay')) {
 		apply_sirran_airplane_manual_overlay($parsed, $rel);
+	}
+	if (function_exists('apply_potimeb_phases_manual_overlay')) {
+		apply_potimeb_phases_manual_overlay($parsed, $rel);
+	}
+	if (function_exists('apply_fungusgrove_callers_manual_overlay')) {
+		apply_fungusgrove_callers_manual_overlay($parsed, $rel);
+	}
+	if (function_exists('apply_manual_wave_overlays')) {
+		apply_manual_wave_overlays($parsed, $rel);
 	}
 }
 
@@ -1289,17 +2639,23 @@ function parse_lua_text($raw, $rel) {
 		'faction_reqs' => array(),
 		'say_branches' => array(),
 		'death_spawns' => array(),
+		'move_tos' => array(),
+		'npc_timers' => array(),
 		'registered_npc_ids' => array_keys($registered),
 		'event_bindings' => $bindings,
 		'npc_content' => array(),
 		'has_named_say_trade' => false,
 		'unsupported_hints' => array(),
+		'encounter' => null,
+		'encounter_members' => array(),
+		'script_edges' => array(),
+		'encounter_waves' => array(),
 	);
 
 	$sayLocals = extract_lua_local_int_consts($raw);
 	$result['_locals'] = $sayLocals;
 
-	// Named Event.say / Event.trade callbacks → per-NPC content
+	// Named / inline Event.say / Event.trade callbacks → per-NPC content
 	$callbackCache = array(); // name => parsed {trades, says, hints} or false
 	$namedSayTrade = false;
 	foreach ($bindings as $b) {
@@ -1316,41 +2672,54 @@ function parse_lua_text($raw, $rel) {
 			);
 			continue;
 		}
-		if ($b['callback'] === null || $b['callback'] === '') {
+		$bag = null;
+		if (!empty($b['inline_body'])) {
+			$namedSayTrade = true;
+			$bodyLines = explode("\n", $b['inline_body']);
+			$lineOffset = lua_offset_to_line($raw, (int)$b['inline_body_start']) - 1;
+			$bag = array(
+				'trades' => array(),
+				'say_branches' => array(),
+				'unsupported_hints' => array(),
+				'_locals' => $sayLocals,
+			);
+			extract_trades_from_lines($bag, $bodyLines, $rel, $lineOffset);
+			$bag['say_branches'] = extract_say_branches_from_lines($bodyLines, $rel, $sayLocals, $lineOffset, $bag['unsupported_hints']);
+		} elseif ($b['callback'] === null || $b['callback'] === '') {
 			// 3-arg registration: no named callback; classic path may still apply.
 			continue;
-		}
-		$namedSayTrade = true;
-		$cb = $b['callback'];
-		if (!array_key_exists($cb, $callbackCache)) {
-			$bodyInfo = extract_lua_function_body($raw, $cb);
-			if ($bodyInfo === null) {
-				$callbackCache[$cb] = false;
-			} else {
-				$bodyLines = explode("\n", $bodyInfo[0]);
-				$lineOffset = lua_offset_to_line($raw, $bodyInfo[1]) - 1;
-				$bag = array(
-					'trades' => array(),
-					'say_branches' => array(),
-					'unsupported_hints' => array(),
-					'_locals' => $sayLocals,
-				);
-				// Always allow trade scan in body; say scan too — content is event-typed by binding.
-				extract_trades_from_lines($bag, $bodyLines, $rel, $lineOffset);
-				$bag['say_branches'] = extract_say_branches_from_lines($bodyLines, $rel, $sayLocals, $lineOffset, $bag['unsupported_hints']);
-				$callbackCache[$cb] = $bag;
+		} else {
+			$namedSayTrade = true;
+			$cb = $b['callback'];
+			if (!array_key_exists($cb, $callbackCache)) {
+				$bodyInfo = extract_lua_function_body($raw, $cb);
+				if ($bodyInfo === null) {
+					$callbackCache[$cb] = false;
+				} else {
+					$bodyLines = explode("\n", $bodyInfo[0]);
+					$lineOffset = lua_offset_to_line($raw, $bodyInfo[1]) - 1;
+					$tmp = array(
+						'trades' => array(),
+						'say_branches' => array(),
+						'unsupported_hints' => array(),
+						'_locals' => $sayLocals,
+					);
+					extract_trades_from_lines($tmp, $bodyLines, $rel, $lineOffset);
+					$tmp['say_branches'] = extract_say_branches_from_lines($bodyLines, $rel, $sayLocals, $lineOffset, $tmp['unsupported_hints']);
+					$callbackCache[$cb] = $tmp;
+				}
 			}
+			if ($callbackCache[$cb] === false) {
+				$result['unsupported_hints'][] = array(
+					'kind' => 'unresolved_callback',
+					'line_no' => $b['line_no'],
+					'script_file' => $rel,
+					'detail' => $cb,
+				);
+				continue;
+			}
+			$bag = $callbackCache[$cb];
 		}
-		if ($callbackCache[$cb] === false) {
-			$result['unsupported_hints'][] = array(
-				'kind' => 'unresolved_callback',
-				'line_no' => $b['line_no'],
-				'script_file' => $rel,
-				'detail' => $cb,
-			);
-			continue;
-		}
-		$bag = $callbackCache[$cb];
 		foreach ($bag['unsupported_hints'] as $h) {
 			$result['unsupported_hints'][] = $h;
 		}
@@ -1402,7 +2771,7 @@ function parse_lua_text($raw, $rel) {
 	$tradeLines = extract_event_trade_lines($lines);
 	$hasNamedTrade = false;
 	foreach ($bindings as $b) {
-		if ($b['event'] === 'trade' && $b['callback']) {
+		if ($b['event'] === 'trade' && ($b['callback'] || !empty($b['inline_body']))) {
 			$hasNamedTrade = true;
 			break;
 		}
@@ -1479,6 +2848,27 @@ function parse_lua_text($raw, $rel) {
 	}
 
 	$result['death_spawns'] = extract_death_spawn_edges($raw, $rel, $result['unsupported_hints']);
+
+	$stemNpcId = null;
+	$base = basename(str_replace('\\', '/', $rel), '.lua');
+	if (ctype_digit($base)) {
+		$stemNpcId = (int)$base;
+	}
+	$moveBag = extract_move_to_and_timers($raw, $rel, $stemNpcId);
+	$result['move_tos'] = $moveBag['move_tos'];
+	$result['npc_timers'] = $moveBag['timers'];
+
+	$encGraph = extract_encounter_graph($raw, $rel, $result['unsupported_hints']);
+	if ($encGraph !== null) {
+		$result['encounter'] = array(
+			'encounter_key' => $encGraph['encounter_key'],
+			'display_name' => $encGraph['display_name'],
+			'script_file' => $encGraph['script_file'],
+		);
+		$result['encounter_members'] = $encGraph['members'];
+		$result['script_edges'] = $encGraph['script_edges'];
+		$result['encounter_waves'] = extract_encounter_waves($raw, $rel);
+	}
 
 	apply_manual_quest_overlays($result, $rel);
 	unset($result['_locals']);

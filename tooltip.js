@@ -25,10 +25,12 @@ document.addEventListener("DOMContentLoaded", () => {
   async function showSpellEffects(event) {
     const spellLink = event.target;
     const spellId = spellLink.dataset.spellId;
+    const spellLevel = spellLink.dataset.spellLevel;
 
     // Fetch spell effects from the server
     try {
-      const response = await fetch(new URL(`spell-preview.php?id=${encodeURIComponent(spellId)}`, tooltipBaseUrl));
+      const levelParam = spellLevel ? `&level=${encodeURIComponent(spellLevel)}` : "";
+      const response = await fetch(new URL(`spell-preview.php?id=${encodeURIComponent(spellId)}${levelParam}`, tooltipBaseUrl));
       const data = await response.text();
       showTooltip(event, data);
 
