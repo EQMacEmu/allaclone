@@ -116,7 +116,7 @@ if ($mode == "npcs") {
 				render_interactive_map($name, $spawn_pts, array(), array(), $fit, $map_opts);
 				$caption = isset($phaseTitles[$potimePhase]) ? $phaseTitles[$potimePhase] : ('Phase ' . $potimePhase);
 				if ($potimePhase === 3) {
-					$caption .= ' ? wave ' . $potimeWave;
+					$caption .= ' — wave ' . $potimeWave;
 				}
 				print "<p class='quest-note'>Showing literal spawn pads for <strong>" . html_attr($caption)
 					. "</strong> (from encounter Lua). RNG / GetX pops omitted. Bosses that unlock via script are plotted even if they start nontargetable.</p>";

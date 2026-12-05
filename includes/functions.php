@@ -906,10 +906,10 @@ function StackApproxVerdict($spell, $cand, $slot, $level) {
 	if ((int)$spell['goodEffect'] !== (int)$cand['goodEffect']) {
 		return 'not_modeled';
 	}
-	// Damage shields are negative; a more negative value is the stronger shield.
-	if ($effect === 59) {
-		$mine = -$mine;
-		$theirs = -$theirs;
+	// Negative effect values (debuffs, damage shields, etc.): more negative or equal overwrites
+	// (buffstacking.cpp FindAffectSlot, ~719-722). Positive values: higher or equal overwrites.
+	if ($theirs < 0) {
+		return ($mine <= $theirs) ? 'approx_overwrites' : 'approx_blocked_by';
 	}
 	return ($mine >= $theirs) ? 'approx_overwrites' : 'approx_blocked_by';
 }
@@ -1732,7 +1732,7 @@ function BuildItemStats($item, $show_name_icon) {
 
 		// Effect: 
 		if (($item["proceffect"] > 0) && ($item["proceffect"] != $item["worneffect"] && $item["worntype"] != 2)) {
-			$spellname = GetFieldByQuery("name", "SELECT name FROM $tbspells WHERE id=" . $item["proceffect"]);
+			$spellname = htmlspecialchars(GetFieldByQuery("name", "SELECT name FROM $tbspells WHERE id=" . $item["proceffect"]), ENT_QUOTES);
 			$spellid = (int)$item["proceffect"];
 			// Proc effects scale with the wearer's level (Proc.Level is only the requirement).
 			$proclevel = (int)($item["proclevel"] ?: $item["proclevel2"]);
@@ -1749,7 +1749,7 @@ function BuildItemStats($item, $show_name_icon) {
 
 		if (($item["worneffect"] > 0 || $item["proceffect"] > 0) && $item["worntype"] == 2) {
 			$effect = (int)($item["worneffect"] ?: $item["proceffect"]);
-			$spellname = GetFieldByQuery("name", "SELECT name FROM $tbspells WHERE id=" . $effect);
+			$spellname = htmlspecialchars(GetFieldByQuery("name", "SELECT name FROM $tbspells WHERE id=" . $effect), ENT_QUOTES);
 			$wornlevel = (int)$item["wornlevel"];
 			$lvlQuery = $wornlevel > 0 ? "&level=$wornlevel" : "";
 			$lvlAttr = $wornlevel > 0 ? " data-spell-level='$wornlevel'" : "";
@@ -1766,7 +1766,7 @@ function BuildItemStats($item, $show_name_icon) {
 
 		// Focus Effect
 		if (($expansion >= 3) && ($item["focuseffect"] > 0) && ($item["focuseffect"] < 65535)) {
-			$spellname = GetFieldByQuery("name", "SELECT name FROM $tbspells WHERE id=" . $item["focuseffect"]);
+			$spellname = htmlspecialchars(GetFieldByQuery("name", "SELECT name FROM $tbspells WHERE id=" . $item["focuseffect"]), ENT_QUOTES);
 			$effect = (int)$item["focuseffect"];
 			// Focus effects scale with the wearer's level, not the item's focuslevel.
 			array_push($line, "Focus Effect:", "<a href='spell.php?id=$effect' data-spell-id='$effect'>$spellname</a>");
@@ -1778,7 +1778,7 @@ function BuildItemStats($item, $show_name_icon) {
 		// Effect: Divine Aura (Must Equip. Casting Time: 1.0)
 		// Effect: Identify (Casting Time: 4.0)
 		if (($item["clickeffect"] > 0) && ($item["clickeffect"] < 65535)) {
-			$spellname = GetFieldByQuery("name", "SELECT name FROM $tbspells WHERE id=" . $item["clickeffect"]);
+			$spellname = htmlspecialchars(GetFieldByQuery("name", "SELECT name FROM $tbspells WHERE id=" . $item["clickeffect"]), ENT_QUOTES);
 			$effect = (int)$item["clickeffect"];
 			// Only tiered potions (spell 49 or 1252-1266) use the item's clicklevel as caster level.
 			// Other clickies scale with the user's level; clicklevel is just the requirement.
