@@ -199,6 +199,12 @@ if (!function_exists('map_npc_combat_meta')) {
 	 *
 	 * @return array{aggroradius:int,assistradius:int,npc_faction_id:int,primary_faction_id:int,ignore_primary_assist:int}
 	 */
+	function &map_npc_combat_meta_cache()
+	{
+		static $cache = array();
+		return $cache;
+	}
+
 	function map_npc_combat_meta($npc_id)
 	{
 		global $db, $tbnpctypes, $tbnpcfaction;
@@ -214,6 +220,10 @@ if (!function_exists('map_npc_combat_meta')) {
 		if ($npc_id <= 0 || empty($db) || empty($tbnpctypes)) {
 			return $empty;
 		}
+		$cache = &map_npc_combat_meta_cache();
+		if (isset($cache[$npc_id])) {
+			return $cache[$npc_id];
+		}
 		$nf = !empty($tbnpcfaction) ? $tbnpcfaction : 'npc_faction';
 		$q = mysqli_query($db, "SELECT n.aggroradius, n.assistradius, n.npc_faction_id,
 				IFNULL(nf.primaryfaction, 0) AS primary_faction_id,
@@ -225,17 +235,19 @@ if (!function_exists('map_npc_combat_meta')) {
 			if ($q) {
 				mysqli_free_result($q);
 			}
+			$cache[$npc_id] = $empty;
 			return $empty;
 		}
 		mysqli_free_result($q);
 		list($aggro, $assist) = map_effective_aggro_assist($row['aggroradius'], $row['assistradius']);
-		return array(
+		$cache[$npc_id] = array(
 			'aggroradius' => $aggro,
 			'assistradius' => $assist,
 			'npc_faction_id' => (int)$row['npc_faction_id'],
 			'primary_faction_id' => (int)$row['primary_faction_id'],
 			'ignore_primary_assist' => (int)$row['ignore_primary_assist'],
 		);
+		return $cache[$npc_id];
 	}
 }
 
@@ -243,6 +255,12 @@ if (!function_exists('map_npc_page_url')) {
 	/**
 	 * NPC page URL; quest detail URL when quest browsing is on and a row exists for this zone.
 	 */
+	function &map_npc_page_url_cache()
+	{
+		static $cache = array();
+		return $cache;
+	}
+
 	function map_npc_page_url($npc_id, $zone_short, $prefer_quest = false)
 	{
 		global $db, $root_url, $AllowQuestsNPC, $tbquestnpc;
@@ -256,7 +274,13 @@ if (!function_exists('map_npc_page_url')) {
 		if (!$prefer_quest || empty($AllowQuestsNPC) || $zone_short === '' || empty($tbquestnpc)) {
 			return $npc_url;
 		}
+		$cache = &map_npc_page_url_cache();
+		$cache_key = $npc_id . '|' . $zone_short;
+		if (isset($cache[$cache_key])) {
+			return $cache[$cache_key];
+		}
 		if (!function_exists('quest_tables_ready') || !quest_tables_ready($db)) {
+			$cache[$cache_key] = $npc_url;
 			return $npc_url;
 		}
 		$q = mysqli_query($db, "SELECT 1 FROM $tbquestnpc WHERE npc_id=$npc_id
@@ -266,9 +290,110 @@ if (!function_exists('map_npc_page_url')) {
 			mysqli_free_result($q);
 		}
 		if ($has && function_exists('quest_npc_detail_url')) {
-			return quest_npc_detail_url($npc_id, $zone_short);
+			$cache[$cache_key] = quest_npc_detail_url($npc_id, $zone_short);
+			return $cache[$cache_key];
 		}
+		$cache[$cache_key] = $npc_url;
 		return $npc_url;
+	}
+}
+
+if (!function_exists('map_preload_npc_map_meta')) {
+	/**
+	 * Batch-warm combat meta, quest page URLs, and name/bodytype caches for many NPCs.
+	 */
+	function map_preload_npc_map_meta($npc_ids, $zone_short = '', $prefer_quest = false)
+	{
+		global $db, $tbnpctypes, $tbnpcfaction, $root_url, $AllowQuestsNPC, $tbquestnpc;
+
+		$ids = array();
+		foreach ((array)$npc_ids as $nid) {
+			$nid = (int)$nid;
+			if ($nid > 0) {
+				$ids[$nid] = true;
+			}
+		}
+		if (count($ids) === 0 || empty($db)) {
+			return;
+		}
+		$idList = implode(',', array_keys($ids));
+		$tbl = !empty($tbnpctypes) ? $tbnpctypes : 'npc_types';
+		$nf = !empty($tbnpcfaction) ? $tbnpcfaction : 'npc_faction';
+		$emptyCombat = array(
+			'aggroradius' => 70,
+			'assistradius' => 70,
+			'npc_faction_id' => 0,
+			'primary_faction_id' => 0,
+			'ignore_primary_assist' => 0,
+		);
+		$combatCache = &map_npc_combat_meta_cache();
+		$rowCache = &map_npc_row_cache();
+		$q = mysqli_query($db, "SELECT n.id, n.name, n.bodytype, n.aggroradius, n.assistradius, n.npc_faction_id,
+				IFNULL(nf.primaryfaction, 0) AS primary_faction_id,
+				IFNULL(nf.ignore_primary_assist, 0) AS ignore_primary_assist
+			FROM $tbl n
+			LEFT JOIN $nf nf ON nf.id = n.npc_faction_id
+			WHERE n.id IN ($idList)");
+		$found = array();
+		while ($q && ($row = mysqli_fetch_assoc($q))) {
+			$nid = (int)$row['id'];
+			$found[$nid] = true;
+			$rowCache[$nid] = array('name' => $row['name'], 'bodytype' => $row['bodytype']);
+			list($aggro, $assist) = map_effective_aggro_assist($row['aggroradius'], $row['assistradius']);
+			$combatCache[$nid] = array(
+				'aggroradius' => $aggro,
+				'assistradius' => $assist,
+				'npc_faction_id' => (int)$row['npc_faction_id'],
+				'primary_faction_id' => (int)$row['primary_faction_id'],
+				'ignore_primary_assist' => (int)$row['ignore_primary_assist'],
+			);
+		}
+		if ($q) {
+			mysqli_free_result($q);
+		}
+		foreach ($ids as $nid => $_) {
+			if (!isset($found[$nid])) {
+				$rowCache[$nid] = null;
+				$combatCache[$nid] = $emptyCombat;
+			}
+		}
+
+		$zone_short = preg_replace('/[^a-zA-Z0-9_]/', '', (string)$zone_short);
+		if (!$prefer_quest || empty($AllowQuestsNPC) || $zone_short === '' || empty($tbquestnpc)) {
+			return;
+		}
+		if (!function_exists('quest_tables_ready') || !quest_tables_ready($db)) {
+			return;
+		}
+		$urlCache = &map_npc_page_url_cache();
+		$questIds = array();
+		$qq = mysqli_query($db, "SELECT npc_id FROM $tbquestnpc
+			WHERE zone_short='" . addslashes($zone_short) . "' AND npc_id IN ($idList)");
+		while ($qq && ($qr = mysqli_fetch_assoc($qq))) {
+			$questIds[(int)$qr['npc_id']] = true;
+		}
+		if ($qq) {
+			mysqli_free_result($qq);
+		}
+		foreach ($ids as $nid => $_) {
+			$key = $nid . '|' . $zone_short;
+			if (isset($urlCache[$key])) {
+				continue;
+			}
+			if (isset($questIds[$nid]) && function_exists('quest_npc_detail_url')) {
+				$urlCache[$key] = quest_npc_detail_url($nid, $zone_short);
+			} else {
+				$urlCache[$key] = $root_url . 'npc.php?id=' . $nid;
+			}
+		}
+	}
+}
+
+if (!function_exists('map_npc_row_cache')) {
+	function &map_npc_row_cache()
+	{
+		static $cache = array();
+		return $cache;
 	}
 }
 
@@ -459,6 +584,7 @@ if (!function_exists('fetch_zone_npc_map_spawns')) {
 	function fetch_zone_npc_map_spawns($zone_short, $exclude_npc_ids = array(), $cap = 4000)
 	{
 		global $db, $tbspawn2, $tbspawnentry, $tbnpctypes, $tbnpcfaction, $root_url, $HideInvisibleMen;
+		static $pool_cache = array();
 
 		$zone_short = preg_replace('/[^a-zA-Z0-9_]/', '', (string)$zone_short);
 		$cap = (int)$cap;
@@ -480,75 +606,89 @@ if (!function_exists('fetch_zone_npc_map_spawns')) {
 			}
 		}
 
-		$filter = function_exists('gatefilter') ? gatefilter(array($tbspawnentry, $tbspawn2)) : '';
-		$invis = '';
-		if (!empty($HideInvisibleMen)) {
-			$invis = " AND $tbnpctypes.race!=127 AND $tbnpctypes.race!=240";
-		}
-		$nontarget = map_sql_exclude_nontargetable_bodytypes($tbnpctypes);
-		$nf = !empty($tbnpcfaction) ? $tbnpcfaction : 'npc_faction';
-		$query = "SELECT $tbnpctypes.id AS npc_id, $tbnpctypes.name AS npc_name,
-				$tbspawn2.x AS x, $tbspawn2.y AS y, $tbspawn2.z AS z,
-				$tbnpctypes.aggroradius AS aggroradius,
-				$tbnpctypes.assistradius AS assistradius,
-				$tbnpctypes.npc_faction_id AS npc_faction_id,
-				IFNULL($nf.primaryfaction, 0) AS primary_faction_id,
-				IFNULL($nf.ignore_primary_assist, 0) AS ignore_primary_assist
-			FROM $tbspawn2
-			JOIN $tbspawnentry ON $tbspawnentry.spawngroupID = $tbspawn2.spawngroupID
-			JOIN $tbnpctypes ON $tbnpctypes.id = $tbspawnentry.npcID
-			LEFT JOIN $nf ON $nf.id = $tbnpctypes.npc_faction_id
-			WHERE $tbspawn2.zone = '" . addslashes($zone_short) . "'
-			$invis
-			$nontarget
-			$filter
-			LIMIT " . (int)$cap;
-		$result = mysqli_query($db, $query);
-		if (!$result) {
-			return array();
+		$cache_key = $zone_short . '|' . $cap;
+		if (!isset($pool_cache[$cache_key])) {
+			$filter = function_exists('gatefilter') ? gatefilter(array($tbspawnentry, $tbspawn2)) : '';
+			$invis = '';
+			if (!empty($HideInvisibleMen)) {
+				$invis = " AND $tbnpctypes.race!=127 AND $tbnpctypes.race!=240";
+			}
+			$nontarget = map_sql_exclude_nontargetable_bodytypes($tbnpctypes);
+			$nf = !empty($tbnpcfaction) ? $tbnpcfaction : 'npc_faction';
+			$query = "SELECT $tbnpctypes.id AS npc_id, $tbnpctypes.name AS npc_name,
+					$tbspawn2.x AS x, $tbspawn2.y AS y, $tbspawn2.z AS z,
+					$tbnpctypes.aggroradius AS aggroradius,
+					$tbnpctypes.assistradius AS assistradius,
+					$tbnpctypes.npc_faction_id AS npc_faction_id,
+					IFNULL($nf.primaryfaction, 0) AS primary_faction_id,
+					IFNULL($nf.ignore_primary_assist, 0) AS ignore_primary_assist
+				FROM $tbspawn2
+				JOIN $tbspawnentry ON $tbspawnentry.spawngroupID = $tbspawn2.spawngroupID
+				JOIN $tbnpctypes ON $tbnpctypes.id = $tbspawnentry.npcID
+				LEFT JOIN $nf ON $nf.id = $tbnpctypes.npc_faction_id
+				WHERE $tbspawn2.zone = '" . addslashes($zone_short) . "'
+				$invis
+				$nontarget
+				$filter
+				LIMIT " . (int)$cap;
+			$result = mysqli_query($db, $query);
+			$full = array();
+			if ($result) {
+				$seen = array();
+				while ($row = mysqli_fetch_assoc($result)) {
+					$nid = (int)$row['npc_id'];
+					if ($nid <= 0) {
+						continue;
+					}
+					$px = (float)$row['x'];
+					$py = (float)$row['y'];
+					$pz = (float)$row['z'];
+					$key = $nid . '|' . $px . '|' . $py . '|' . $pz;
+					if (isset($seen[$key])) {
+						continue;
+					}
+					$seen[$key] = true;
+					$label = $row['npc_name'];
+					if (function_exists('ReadableNpcName')) {
+						$label = ReadableNpcName($row['npc_name']);
+					} else {
+						$label = str_replace('_', ' ', (string)$row['npc_name']);
+					}
+					list($aggro, $assist) = map_effective_aggro_assist($row['aggroradius'], $row['assistradius']);
+					$full[] = array(
+						'x' => $px,
+						'y' => $py,
+						'z' => $pz,
+						'label' => $label,
+						'npc_id' => $nid,
+						'url' => $root_url . 'npc.php?id=' . $nid,
+						'kind' => 'nearby',
+						'aggroradius' => $aggro,
+						'assistradius' => $assist,
+						'npc_faction_id' => (int)$row['npc_faction_id'],
+						'primary_faction_id' => (int)$row['primary_faction_id'],
+						'ignore_primary_assist' => (int)$row['ignore_primary_assist'],
+					);
+					if (count($full) >= $cap) {
+						break;
+					}
+				}
+				mysqli_free_result($result);
+			}
+			$pool_cache[$cache_key] = $full;
 		}
 
-		$out = array();
-		$seen = array();
-		while ($row = mysqli_fetch_assoc($result)) {
-			$nid = (int)$row['npc_id'];
-			if ($nid <= 0 || isset($exclude[$nid])) {
-				continue;
-			}
-			$px = (float)$row['x'];
-			$py = (float)$row['y'];
-			$pz = (float)$row['z'];
-			$key = $nid . '|' . $px . '|' . $py . '|' . $pz;
-			if (isset($seen[$key])) {
-				continue;
-			}
-			$seen[$key] = true;
-			$label = $row['npc_name'];
-			if (function_exists('ReadableNpcName')) {
-				$label = ReadableNpcName($row['npc_name']);
-			} else {
-				$label = str_replace('_', ' ', (string)$row['npc_name']);
-			}
-			list($aggro, $assist) = map_effective_aggro_assist($row['aggroradius'], $row['assistradius']);
-			$out[] = array(
-				'x' => $px,
-				'y' => $py,
-				'z' => $pz,
-				'label' => $label,
-				'npc_id' => $nid,
-				'url' => $root_url . 'npc.php?id=' . $nid,
-				'kind' => 'nearby',
-				'aggroradius' => $aggro,
-				'assistradius' => $assist,
-				'npc_faction_id' => (int)$row['npc_faction_id'],
-				'primary_faction_id' => (int)$row['primary_faction_id'],
-				'ignore_primary_assist' => (int)$row['ignore_primary_assist'],
-			);
-			if (count($out) >= $cap) {
-				break;
-			}
+		if (count($exclude) === 0) {
+			return $pool_cache[$cache_key];
 		}
-		mysqli_free_result($result);
+		$out = array();
+		foreach ($pool_cache[$cache_key] as $pt) {
+			$nid = isset($pt['npc_id']) ? (int)$pt['npc_id'] : 0;
+			if ($nid > 0 && isset($exclude[$nid])) {
+				continue;
+			}
+			$out[] = $pt;
+		}
 		return $out;
 	}
 }
@@ -589,6 +729,15 @@ if (!function_exists('render_interactive_map')) {
 		$safe_nearby = array();
 		$nearby_src = isset($options['nearby_points']) && is_array($options['nearby_points'])
 			? $options['nearby_points'] : array();
+		$nearby_exclude = array();
+		if (!empty($options['nearby_exclude_npc_ids']) && is_array($options['nearby_exclude_npc_ids'])) {
+			foreach ($options['nearby_exclude_npc_ids'] as $eid) {
+				$eid = (int)$eid;
+				if ($eid > 0) {
+					$nearby_exclude[$eid] = true;
+				}
+			}
+		}
 		foreach ($nearby_src as $pt) {
 			$entry = map_sanitize_spawn_point($pt);
 			if ($entry !== null) {
@@ -616,7 +765,32 @@ if (!function_exists('render_interactive_map')) {
 		if ($nearby_default > $nearby_max) {
 			$nearby_default = $nearby_max;
 		}
-		$has_nearby = count($safe_nearby) > 0;
+		// Share one zone nearby JSON blob across every map on the page (grimling-scale payload cut).
+		$nearby_share = !empty($options['nearby_share']) && count($safe_nearby) > 0 && $short_name !== '';
+		$nearby_points_key = '';
+		static $nearby_pools_emitted = array();
+		if ($nearby_share) {
+			$nearby_points_key = $short_name;
+			if (empty($nearby_pools_emitted[$nearby_points_key])) {
+				echo "<script>window.AllacloneNearbyPools=window.AllacloneNearbyPools||{};"
+					. "window.AllacloneNearbyPools[" . json_encode($nearby_points_key)
+					. "]=" . json_encode($safe_nearby, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT)
+					. ";</script>\n";
+				$nearby_pools_emitted[$nearby_points_key] = true;
+			}
+			$safe_nearby = array();
+		} elseif (count($nearby_exclude) > 0 && count($safe_nearby) > 0) {
+			$filtered = array();
+			foreach ($safe_nearby as $pt) {
+				$nid = isset($pt['npc_id']) ? (int)$pt['npc_id'] : 0;
+				if ($nid > 0 && isset($nearby_exclude[$nid])) {
+					continue;
+				}
+				$filtered[] = $pt;
+			}
+			$safe_nearby = $filtered;
+		}
+		$has_nearby = ($nearby_points_key !== '') || count($safe_nearby) > 0;
 
 		$safe_roam = array();
 		foreach ($roam_boxes as $box) {
@@ -677,6 +851,8 @@ if (!function_exists('render_interactive_map')) {
 			'layerFiles' => $layers,
 			'spawnPoints' => $safe_points,
 			'nearbyPoints' => $safe_nearby,
+			'nearbyPointsKey' => $nearby_points_key,
+			'nearbyExcludeNpcIds' => array_map('intval', array_keys($nearby_exclude)),
 			'nearbyDefaultRange' => $nearby_default,
 			'nearbyMaxRange' => $nearby_max,
 			'nearbyMinRange' => $nearby_min,
@@ -1036,14 +1212,18 @@ if (!function_exists('map_with_nearby_options')) {
 			}
 		}
 		$exclude = array_values(array_unique($exclude));
-		$nearby = fetch_zone_npc_map_spawns($zone_short, $exclude, 4000);
+		$zone_short = preg_replace('/[^a-zA-Z0-9_]/', '', (string)$zone_short);
+		// Full zone pool (cached); excludes applied in render / JS so multi-map pages can share one JSON blob.
+		$nearby = fetch_zone_npc_map_spawns($zone_short, array(), 4000);
 		$options['nearby_points'] = $nearby;
+		$options['nearby_exclude_npc_ids'] = $exclude;
+		$options['nearby_share'] = true;
 		$options['nearby_min_range'] = 0;
 		// Large max so a maxed slider can reveal the full zone pool from page anchors.
 		$options['nearby_max_range'] = 5000;
 		$options['nearby_default_range'] = isset($SpawngroupAroundRange)
 			? (int)$SpawngroupAroundRange : 100;
-		$options['zone_short'] = preg_replace('/[^a-zA-Z0-9_]/', '', (string)$zone_short);
+		$options['zone_short'] = $zone_short;
 		if (empty($options['map_focus_url'])) {
 			$options['map_focus_url'] = $root_url . 'map_focus.php';
 		}
@@ -1365,7 +1545,8 @@ if (!function_exists('fetch_npc_map_roam_boxes')) {
 		if ($npc_id <= 0 || $zone_short === '') {
 			return array();
 		}
-		$spawnentryfilter = function_exists('gatefilter') ? gatefilter(array($tbspawnentry, $tbspawn2, $tbspawngroup)) : '';
+		// spawngroup has no min_expansion / content_flags columns — gate via spawnentry/spawn2 only.
+		$spawnentryfilter = function_exists('gatefilter') ? gatefilter(array($tbspawnentry, $tbspawn2)) : '';
 		$query = "SELECT DISTINCT
 				$tbspawngroup.min_x, $tbspawngroup.max_x, $tbspawngroup.min_y, $tbspawngroup.max_y
 			FROM $tbspawngroup
@@ -1783,13 +1964,18 @@ if (!function_exists('map_quest_spawn_point')) {
 		$row = null;
 		global $db, $tbnpctypes;
 		$tbl = !empty($tbnpctypes) ? $tbnpctypes : 'npc_types';
-		if (!empty($db)) {
+		$rowCache = &map_npc_row_cache();
+		if (array_key_exists($npc_id, $rowCache)) {
+			$row = $rowCache[$npc_id];
+		} elseif (!empty($db)) {
 			$q = mysqli_query($db, "SELECT name, bodytype FROM $tbl WHERE id=$npc_id LIMIT 1");
 			if ($q && ($row = mysqli_fetch_assoc($q))) {
 				mysqli_free_result($q);
 			} elseif ($q) {
 				mysqli_free_result($q);
+				$row = null;
 			}
+			$rowCache[$npc_id] = $row;
 		}
 		if ($row) {
 			if (!empty($row['name'])) {
@@ -1936,6 +2122,11 @@ if (!function_exists('fetch_encounter_map_data')) {
 		}
 		if ($mres) {
 			mysqli_free_result($mres);
+		}
+
+		// Warm request caches for member NPC rows / combat meta / quest URLs (one IN query each).
+		if (count($members) > 0) {
+			map_preload_npc_map_meta(array_keys($members), $zone_short, true);
 		}
 
 		$points = array();

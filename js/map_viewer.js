@@ -293,7 +293,29 @@
     this.mapBaseUrl = this.opts.mapBaseUrl || 'map_txt/';
     this.layerFiles = this.opts.layerFiles || [];
     this.spawnPoints = (this.opts.spawnPoints || []).map(spawnToCanvas);
-    this.nearbyPointsAll = (this.opts.nearbyPoints || []).map(spawnToCanvas);
+    var nearbySrc = this.opts.nearbyPoints || [];
+    if ((!nearbySrc || !nearbySrc.length) && this.opts.nearbyPointsKey &&
+        global.AllacloneNearbyPools &&
+        global.AllacloneNearbyPools[this.opts.nearbyPointsKey]) {
+      nearbySrc = global.AllacloneNearbyPools[this.opts.nearbyPointsKey];
+    }
+    var nearbyExclude = {};
+    if (this.opts.nearbyExcludeNpcIds && this.opts.nearbyExcludeNpcIds.length) {
+      for (var ex = 0; ex < this.opts.nearbyExcludeNpcIds.length; ex++) {
+        nearbyExclude[Number(this.opts.nearbyExcludeNpcIds[ex]) || 0] = true;
+      }
+    }
+    if (nearbySrc && nearbySrc.length && nearbyExclude) {
+      var filteredNearby = [];
+      for (var ni = 0; ni < nearbySrc.length; ni++) {
+        var npt = nearbySrc[ni];
+        var nnid = npt && npt.npc_id != null ? Number(npt.npc_id) : 0;
+        if (nnid && nearbyExclude[nnid]) continue;
+        filteredNearby.push(npt);
+      }
+      nearbySrc = filteredNearby;
+    }
+    this.nearbyPointsAll = (nearbySrc || []).map(spawnToCanvas);
     this.nearbyMinRange = Number(this.opts.nearbyMinRange);
     if (!isFinite(this.nearbyMinRange) || this.nearbyMinRange < 0) this.nearbyMinRange = 0;
     this.nearbyMaxRange = Number(this.opts.nearbyMaxRange);

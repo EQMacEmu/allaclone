@@ -452,9 +452,13 @@ if ($AllowQuestsNPC == TRUE) {
 	// Direct links to scripted encounters (events, raids, waves) so they are findable from the zone page.
 	include_once($includes_dir . 'quest_helpers.php');
 	if (function_exists('quest_encounter_tables_ready') && quest_encounter_tables_ready($db)) {
-		global $tbquestencounter;
-		$zEncRes = mysqli_query($db, "SELECT id, display_name FROM $tbquestencounter
-			WHERE zone_short='" . addslashes($name) . "' ORDER BY display_name, encounter_key");
+		global $tbquestencounter, $tbzones;
+		$zoneGate = function_exists('gatefilter') ? gatefilter(array($tbzones)) : '';
+		$zEncRes = mysqli_query($db, "SELECT e.id, e.display_name FROM $tbquestencounter e
+			JOIN $tbzones ON $tbzones.short_name = e.zone_short
+			WHERE e.zone_short='" . addslashes($name) . "'
+			$zoneGate
+			ORDER BY e.display_name, e.encounter_key");
 		$zEnc = array();
 		while ($zEncRes && ($ze = mysqli_fetch_assoc($zEncRes))) {
 			$zEnc[] = $ze;

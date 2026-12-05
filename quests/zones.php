@@ -148,23 +148,44 @@ $rows = count($allRows);
 $encounterMemberNpcIds = array(); // npc_id => true when in a non-wave role for this zone view
 $encounters = array();
 if ($aZone != '' && $searchName == '' && !$hasItemSearch && quest_encounter_tables_ready($db)) {
-	global $tbquestencounter, $tbquestencountermember, $tbquestscriptedge;
+	global $tbquestencounter, $tbquestencountermember, $tbquestscriptedge, $tbzones;
+	$zoneEsc = addslashes($aZone);
+	$zoneJoin = "JOIN $tbzones ON $tbzones.short_name = e.zone_short";
+	$zoneGate = function_exists('gatefilter') ? gatefilter(array($tbzones)) : '';
 	$eres = mysqli_query($db, "SELECT e.id, e.encounter_key, e.display_name, e.script_file
 		FROM $tbquestencounter e
-		WHERE e.zone_short='" . addslashes($aZone) . "'
+		$zoneJoin
+		WHERE e.zone_short='$zoneEsc'
+		$zoneGate
 		ORDER BY e.display_name, e.encounter_key");
+	$encountersById = array();
+	$encounterIds = array();
 	while ($eres && ($er = mysqli_fetch_assoc($eres))) {
 		$eid = (int)$er['id'];
 		$er['members'] = array();
-		$mres = mysqli_query($db, "SELECT m.npc_id, m.role, qn.npc_name,
-			(SELECT COUNT(*) FROM $tbquesttrade t WHERE t.npc_id=m.npc_id AND t.zone_short='" . addslashes($aZone) . "') AS trade_count,
-			(SELECT COUNT(*) FROM $tbquestsaybranch s WHERE s.npc_id=m.npc_id AND s.zone_short='" . addslashes($aZone) . "') AS say_count
+		$er['timer_targets'] = array();
+		$encountersById[$eid] = $er;
+		$encounterIds[] = $eid;
+	}
+	if ($eres) {
+		mysqli_free_result($eres);
+	}
+	if (count($encounterIds) > 0) {
+		$idList = implode(',', array_map('intval', $encounterIds));
+		$mres = mysqli_query($db, "SELECT m.encounter_id, m.npc_id, m.role, qn.npc_name,
+			(SELECT COUNT(*) FROM $tbquesttrade t WHERE t.npc_id=m.npc_id AND t.zone_short='$zoneEsc') AS trade_count,
+			(SELECT COUNT(*) FROM $tbquestsaybranch s WHERE s.npc_id=m.npc_id AND s.zone_short='$zoneEsc') AS say_count
 			FROM $tbquestencountermember m
-			LEFT JOIN $tbquestnpc qn ON qn.npc_id=m.npc_id AND qn.zone_short='" . addslashes($aZone) . "'
-			WHERE m.encounter_id=$eid
+			LEFT JOIN $tbquestnpc qn ON qn.npc_id=m.npc_id AND qn.zone_short='$zoneEsc'
+			WHERE m.encounter_id IN ($idList)
 			ORDER BY FIELD(m.role,'town','escort','rooted','partner','boss','governor','member','wave_type'), m.npc_id");
 		while ($mres && ($mr = mysqli_fetch_assoc($mres))) {
-			$er['members'][] = $mr;
+			$eid = (int)$mr['encounter_id'];
+			if (!isset($encountersById[$eid])) {
+				continue;
+			}
+			unset($mr['encounter_id']);
+			$encountersById[$eid]['members'][] = $mr;
 			if ($mr['role'] !== 'wave_type') {
 				$encounterMemberNpcIds[(int)$mr['npc_id']] = true;
 			}
@@ -173,19 +194,22 @@ if ($aZone != '' && $searchName == '' && !$hasItemSearch && quest_encounter_tabl
 			mysqli_free_result($mres);
 		}
 		// NPCs a timer handler spawns (true "waves"); other wave_type members are death-chain / boss spawns.
-		$er['timer_targets'] = array();
-		$ttres = mysqli_query($db, "SELECT DISTINCT to_npc_id FROM $tbquestscriptedge
-			WHERE encounter_id=$eid AND trigger_kind='timer' AND edge_kind IN ('spawn2','unique_spawn') AND to_npc_id>0");
+		$ttres = mysqli_query($db, "SELECT encounter_id, to_npc_id FROM $tbquestscriptedge
+			WHERE encounter_id IN ($idList) AND trigger_kind='timer'
+			AND edge_kind IN ('spawn2','unique_spawn') AND to_npc_id>0");
 		while ($ttres && ($tt = mysqli_fetch_assoc($ttres))) {
-			$er['timer_targets'][(int)$tt['to_npc_id']] = true;
+			$eid = (int)$tt['encounter_id'];
+			if (!isset($encountersById[$eid])) {
+				continue;
+			}
+			$encountersById[$eid]['timer_targets'][(int)$tt['to_npc_id']] = true;
 		}
 		if ($ttres) {
 			mysqli_free_result($ttres);
 		}
-		$encounters[] = $er;
 	}
-	if ($eres) {
-		mysqli_free_result($eres);
+	foreach ($encounterIds as $eid) {
+		$encounters[] = $encountersById[$eid];
 	}
 }
 
@@ -230,6 +254,27 @@ if ($rows == 0 && count($encounters) === 0 && !$hasDeathSection) {
 			$jumps[] = "<a href='#encounter-" . (int)$jer['id'] . "'>" . htmlspecialchars($jer['display_name']) . "</a>";
 		}
 		print implode(' &middot; ', $jumps) . "</p>";
+	}
+
+	// One name lookup for every wave_type member across all encounters on this page.
+	$waveNames = array();
+	$waveNameIds = array();
+	foreach ($encounters as $jer) {
+		foreach ($jer['members'] as $mr) {
+			if ($mr['role'] === 'wave_type') {
+				$waveNameIds[(int)$mr['npc_id']] = true;
+			}
+		}
+	}
+	if (count($waveNameIds) > 0) {
+		$waveIdList = implode(',', array_map('intval', array_keys($waveNameIds)));
+		$wnRes = mysqli_query($db, "SELECT id, name FROM npc_types WHERE id IN ($waveIdList)");
+		while ($wnRes && ($wn = mysqli_fetch_assoc($wnRes))) {
+			$waveNames[(int)$wn['id']] = trim(ReadableNpcName($wn['name']));
+		}
+		if ($wnRes) {
+			mysqli_free_result($wnRes);
+		}
 	}
 
 	foreach ($encounters as $er) {
@@ -298,11 +343,12 @@ if ($rows == 0 && count($encounters) === 0 && !$hasDeathSection) {
 		foreach ($er['members'] as $mr) {
 			$npcId = (int)$mr['npc_id'];
 			if ($mr['role'] === 'wave_type') {
-				$n = GetFieldByQuery('name', "SELECT name FROM npc_types WHERE id=$npcId");
 				$wRow = array(
 					'npc_id' => $npcId,
 					'role' => 'wave_type',
-					'label' => $n ? trim(ReadableNpcName($n)) : ('NPC ' . $npcId),
+					'label' => isset($waveNames[$npcId]) && $waveNames[$npcId] !== ''
+						? $waveNames[$npcId]
+						: ('NPC ' . $npcId),
 				);
 				if (isset($er['timer_targets'][$npcId])) {
 					$timedWave[] = $wRow;

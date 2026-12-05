@@ -346,7 +346,7 @@ function quest_print_item_trades($db, $itemId, $role) {
  */
 function quest_item_encounters($db, $itemId) {
 	global $tbquestitems, $tbquesttrade, $tbquesttradeitem, $tbquestencounter, $tbquestencountermember;
-	global $tblootdropentries, $tbloottableentries, $tbnpctypes, $hide_npc_id;
+	global $tblootdropentries, $tbloottableentries, $tbnpctypes, $hide_npc_id, $tbzones;
 
 	$out = array();
 	$itemId = (int)$itemId;
@@ -398,10 +398,13 @@ function quest_item_encounters($db, $itemId) {
 		return $out;
 	}
 	$idList = implode(',', array_map('intval', array_keys($npcIds)));
+	$zoneGate = function_exists('gatefilter') ? gatefilter(array($tbzones)) : '';
 	$res = mysqli_query($db, "SELECT DISTINCT e.id, e.zone_short, e.encounter_key, e.display_name
 		FROM $tbquestencountermember m
 		JOIN $tbquestencounter e ON e.id=m.encounter_id
+		JOIN $tbzones ON $tbzones.short_name = e.zone_short
 		WHERE m.npc_id IN ($idList)
+		$zoneGate
 		ORDER BY e.display_name, e.encounter_key");
 	$seen = array();
 	while ($res && ($row = mysqli_fetch_assoc($res))) {
@@ -567,7 +570,7 @@ function quest_encounter_tables_ready($db) {
  * Returns list of {id, zone_short, encounter_key, display_name, role}.
  */
 function quest_npc_encounters($db, $npcId, $zoneShort = '') {
-	global $tbquestencounter, $tbquestencountermember;
+	global $tbquestencounter, $tbquestencountermember, $tbzones;
 	$out = array();
 	if (!quest_encounter_tables_ready($db)) {
 		return $out;
@@ -577,11 +580,14 @@ function quest_npc_encounters($db, $npcId, $zoneShort = '') {
 	if ($zoneShort !== '') {
 		$zoneClause = " AND e.zone_short='" . addslashes($zoneShort) . "'";
 	}
+	$zoneGate = function_exists('gatefilter') ? gatefilter(array($tbzones)) : '';
 	$q = "SELECT e.id, e.zone_short, e.encounter_key, e.display_name, m.role
 		FROM $tbquestencountermember m
 		JOIN $tbquestencounter e ON e.id = m.encounter_id
+		JOIN $tbzones ON $tbzones.short_name = e.zone_short
 		WHERE m.npc_id=$npcId
 		$zoneClause
+		$zoneGate
 		ORDER BY e.display_name, e.encounter_key";
 	$res = mysqli_query($db, $q);
 	while ($res && ($row = mysqli_fetch_assoc($res))) {
