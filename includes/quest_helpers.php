@@ -743,6 +743,66 @@ function quest_order_trade_chain($trades) {
 }
 
 /**
+ * Split encounter-member trades into start vs win buckets for "How it runs".
+ *
+ * A rewarded trade is still a start when any reward item is the give of another
+ * member trade that itself has no item rewards (arming handoff, e.g. Ring10
+ * ring→Orders feeds Orders→Zrelik). Town trades are always start.
+ *
+ * $townSet / $rootedSet are array_flip'd npc_id maps (isset($set[$npcId])).
+ * Returns array('start' => trades[], 'win' => trades[]).
+ */
+function quest_encounter_classify_trade_buckets($trades, $townSet, $rootedSet) {
+	$handoffGives = array();
+	foreach ($trades as $t) {
+		if (count($t['reward_ids']) > 0) {
+			continue;
+		}
+		foreach ($t['give_ids'] as $gid) {
+			$handoffGives[(int)$gid] = true;
+		}
+	}
+
+	$startTrades = array();
+	$winTrades = array();
+	foreach ($trades as $t) {
+		$npcId = (int)$t['npc_id'];
+		$hasReward = count($t['reward_ids']) > 0;
+		$isTown = isset($townSet[$npcId]);
+		$isRooted = isset($rootedSet[$npcId]);
+		$feedsHandoff = false;
+		if ($hasReward) {
+			foreach ($t['reward_ids'] as $rid) {
+				if (isset($handoffGives[(int)$rid])) {
+					$feedsHandoff = true;
+					break;
+				}
+			}
+		}
+
+		if ($isTown) {
+			$startTrades[] = $t;
+		} elseif ($feedsHandoff) {
+			$startTrades[] = $t;
+		} elseif ($isRooted && $hasReward) {
+			$winTrades[] = $t;
+		} elseif ($isRooted && !$hasReward) {
+			// GrimlingWar Cullin0: town starter labeled rooted
+			$startTrades[] = $t;
+		} elseif (!$isRooted && !$isTown) {
+			// partner / member / escort trades — treat as start if no rewards, else win-ish
+			if ($hasReward) {
+				$winTrades[] = $t;
+			} else {
+				$startTrades[] = $t;
+			}
+		}
+	}
+
+	return array('start' => $startTrades, 'win' => $winTrades);
+}
+
+/**
  * Build epic-guide style walkthrough steps for a fort-raid-like encounter.
  * Returns list of HTML step strings, or empty array when no player start is found
  * (mechanic-only scripts like miners stay roster-only).
@@ -1070,32 +1130,11 @@ function quest_synthesize_encounter_walkthrough($db, $encounterId) {
 		return quest_synthesize_mechanic_walkthrough($db, $encounterId, $zone, $allMembers, $root_url, $encScriptFile);
 	}
 
-	$winTrades = array();
-	$startTrades = array();
 	$townSet = array_flip($byRole['town']);
 	$rootedSet = array_flip($byRole['rooted']);
-
-	foreach ($trades as $t) {
-		$npcId = (int)$t['npc_id'];
-		$hasReward = count($t['reward_ids']) > 0;
-		$isTown = isset($townSet[$npcId]);
-		$isRooted = isset($rootedSet[$npcId]);
-		if ($isRooted && $hasReward) {
-			$winTrades[] = $t;
-		} elseif ($isTown) {
-			$startTrades[] = $t;
-		} elseif ($isRooted && !$hasReward) {
-			// GrimlingWar Cullin0: town starter labeled rooted
-			$startTrades[] = $t;
-		} elseif (!$isRooted && !$isTown) {
-			// partner / member / escort trades — treat as start if no rewards, else win-ish
-			if ($hasReward) {
-				$winTrades[] = $t;
-			} else {
-				$startTrades[] = $t;
-			}
-		}
-	}
+	$buckets = quest_encounter_classify_trade_buckets($trades, $townSet, $rootedSet);
+	$startTrades = $buckets['start'];
+	$winTrades = $buckets['win'];
 
 	// If town had only chain rewards and rooted win exists, keep start as town chain only
 	if (count($startTrades) === 0 && count($winTrades) === 0) {
@@ -1155,9 +1194,7 @@ function quest_synthesize_encounter_walkthrough($db, $encounterId) {
 	} else {
 		foreach ($startTrades as $t) {
 			$html = quest_walkthrough_handin_html($db, (int)$t['npc_id'], $t['give_ids'], $t['reward_ids'], $root_url);
-			if (count($t['reward_ids']) === 0) {
-				$html .= $isFarm ? ' to start' : ' to start the raid';
-			}
+			$html .= $isFarm ? ' to start' : ' to start the raid';
 			$spawnBits = quest_trade_spawn_link_parts($db, (int)$t['npc_id'], $zone);
 			if (count($spawnBits) > 0) {
 				$html .= ' → spawns ' . implode(', ', $spawnBits);

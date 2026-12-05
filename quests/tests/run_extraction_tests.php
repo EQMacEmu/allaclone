@@ -471,6 +471,46 @@ assert_true($hasWaveCandidate, 'timer wave table candidates');
 assert_true(!$deathSpawnPolluted && count($ring['death_spawns']) === 0, 'no death_spawn pollution from signal-only deaths');
 assert_true(isset($ring['npc_content'][167679]) && count($ring['npc_content'][167679]['trades']) === 1, 'rooted trade still extracted');
 
+// Cursed cycle (ssratemple CurseCycle): qglobal serpent branch, 10-member clear gate reaching
+// the timer-armed serpent spawn, and SpawnSsrakezh timer delays (1s bootstrap vs 2h respawn).
+$cc = parse_lua_file($fixtures . '/encounter_cursed_cycle.lua', 'encounters/CurseCycle.lua');
+$ccGlyphTimer = false;
+$ccRuneTimer = false;
+$ccGlyphGated = false;
+$ccRuneGated = false;
+$ccBootTimer = false;
+$ccRespawnTimer = false;
+$ccSsrakezhGated = false;
+foreach ($cc['script_edges'] as $ce) {
+	$cto = (int)$ce['to_npc_id'];
+	$cdetail = (string)$ce['trigger_detail'];
+	if ($ce['edge_kind'] === 'unique_spawn' && $ce['trigger_kind'] === 'timer' && $cto === 162037 && strpos($cdetail, 'timer:spawnGlyph;if:glyphed_dead=unset') === 0) {
+		$ccGlyphTimer = true;
+	}
+	if ($ce['edge_kind'] === 'unique_spawn' && $ce['trigger_kind'] === 'timer' && $cto === 162038 && strpos($cdetail, 'timer:spawnGlyph;if:glyphed_dead=set') === 0) {
+		$ccRuneTimer = true;
+	}
+	if ($ce['trigger_kind'] === 'death' && $cto === 162258 && strpos($cdetail, 'clear') === 0) {
+		$ccSsrakezhGated = true;
+	}
+	if ($ce['trigger_kind'] === 'death' && (int)$ce['from_npc_id'] === 162012 && $cto === 162037 && strpos($cdetail, 'clear:all;if:glyphed_dead=unset') === 0) {
+		$ccGlyphGated = true;
+	}
+	if ($ce['trigger_kind'] === 'death' && (int)$ce['from_npc_id'] === 162012 && $cto === 162038 && strpos($cdetail, 'clear:all;if:glyphed_dead=set') === 0) {
+		$ccRuneGated = true;
+	}
+	if ($ce['edge_kind'] === 'timer_set' && $cdetail === 'timer:SpawnSsrakezh;ms:1000') {
+		$ccBootTimer = true;
+	}
+	if ($ce['edge_kind'] === 'timer_set' && $cdetail === 'timer:SpawnSsrakezh;ms:7200000') {
+		$ccRespawnTimer = true;
+	}
+}
+assert_true($ccGlyphTimer && $ccRuneTimer, 'Cursed cycle: serpent spawns annotated with the glyphed_dead branch (glyph unset, rune set)');
+assert_true($ccGlyphGated && $ccRuneGated, 'Cursed cycle: serpent spawns carry the clear gate of the signalling member deaths');
+assert_true($ccBootTimer && $ccRespawnTimer, 'Cursed cycle: SpawnSsrakezh delays shown (1000ms bootstrap, 7200000ms respawn)');
+assert_true(!$ccSsrakezhGated, 'Cursed cycle: Ssrakezh respawn is not gated by the serpent 10-kill clear');
+
 // Signal stub (potime-like)
 $stub = parse_lua_file($fixtures . '/encounter_signal_stub.lua', 'potimeb/encounters/PhaseStub.lua');
 assert_true($stub['encounter']['encounter_key'] === 'PhaseStub', 'PhaseStub encounter key');
@@ -818,6 +858,50 @@ assert_true($addDetail === 'clear:2', 'all of the spawned add type must die befo
 assert_true($bossDetail === 'death_complete', 'ungated boss death stays a single-death spawn');
 
 require_once dirname(__DIR__) . '/../includes/quest_helpers.php';
+
+// Start vs win trade buckets (Ring10-style rewarded arming handoff before waves).
+$ring10Trades = array(
+	array('id' => 1, 'npc_id' => 118029, 'give_ids' => array(30369), 'reward_ids' => array(30369, 18511)), // ring → Orders
+	array('id' => 2, 'npc_id' => 118052, 'give_ids' => array(18511), 'reward_ids' => array()), // Orders → Zrelik (arm)
+	array('id' => 3, 'npc_id' => 118085, 'give_ids' => array(1739, 30369), 'reward_ids' => array(1741, 30385)), // head+ring win
+	array('id' => 4, 'npc_id' => 118055, 'give_ids' => array(1741), 'reward_ids' => array(30379)), // trophy win
+);
+$ring10Buckets = quest_encounter_classify_trade_buckets(
+	$ring10Trades,
+	array(),
+	array(118029 => true, 118052 => true, 118085 => true, 118055 => true)
+);
+$ring10StartIds = array_map(function ($t) { return (int)$t['id']; }, $ring10Buckets['start']);
+$ring10WinIds = array_map(function ($t) { return (int)$t['id']; }, $ring10Buckets['win']);
+assert_true($ring10StartIds === array(1, 2), 'Ring10: ring→Orders and Orders→Zrelik are start trades');
+assert_true($ring10WinIds === array(3, 4), 'Ring10: head+ring and trophy stay win trades');
+$ring10Ordered = quest_order_trade_chain($ring10Buckets['start']);
+assert_true(array_map(function ($t) { return (int)$t['id']; }, $ring10Ordered) === array(1, 2), 'Ring10: start chain orders ring→Orders before Orders handoff');
+
+$townStart = array(
+	array('id' => 10, 'npc_id' => 50001, 'give_ids' => array(28700), 'reward_ids' => array(28710)), // town contract reward
+	array('id' => 11, 'npc_id' => 50002, 'give_ids' => array(28710), 'reward_ids' => array(100)), // cave stop
+);
+$townBuckets = quest_encounter_classify_trade_buckets(
+	$townStart,
+	array(50001 => true),
+	array(50002 => true)
+);
+assert_true(array_map(function ($t) { return (int)$t['id']; }, $townBuckets['start']) === array(10), 'Callers-like town rewarded trade stays start');
+assert_true(array_map(function ($t) { return (int)$t['id']; }, $townBuckets['win']) === array(11), 'Callers-like cave stop stays win');
+
+$husmanTrades = array(
+	array('id' => 20, 'npc_id' => 60001, 'give_ids' => array(9001), 'reward_ids' => array()), // rooted no-reward start
+	array('id' => 21, 'npc_id' => 60001, 'give_ids' => array(9002), 'reward_ids' => array(9100)), // rooted stop reward
+);
+$husmanBuckets = quest_encounter_classify_trade_buckets(
+	$husmanTrades,
+	array(),
+	array(60001 => true)
+);
+assert_true(array_map(function ($t) { return (int)$t['id']; }, $husmanBuckets['start']) === array(20), 'rooted no-reward trade is start');
+assert_true(array_map(function ($t) { return (int)$t['id']; }, $husmanBuckets['win']) === array(21), 'rooted stop-with-reward stays win');
+
 $gated = quest_clear_gate_parse('clear:23;spawn:8');
 $gatedSent = quest_clear_death_sentence($gated, 'trash', 'trash', 'Jeplak', 3);
 assert_true(strpos($gatedSent, 'Kill all 23 of trash') === 0, 'gated sentence leads with the kill count');

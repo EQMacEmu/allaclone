@@ -324,9 +324,12 @@ function extract_control_ops_from_body($bodyText, $locals, $rel, $lineOffset, $f
 		}
 
 		if (preg_match('/\beq\.set_timer\s*\(\s*"([^"]+)"/i', $line, $m)) {
+			// Literal delay in ms (e.g. set_timer("SpawnSsrakezh", 1000)); null when not a literal.
+			$timerMs = preg_match('/\beq\.set_timer\s*\(\s*"[^"]+"\s*,\s*(\d+)/i', $line, $msm) ? (int)$msm[1] : null;
 			$ops[] = array(
 				'op' => 'timer_set',
 				'timer' => $m[1],
+				'ms' => $timerMs,
 				'line_no' => $lineNo,
 				'script_file' => $rel,
 			);
@@ -972,9 +975,32 @@ function extract_encounter_graph($text, $rel, &$hints = null) {
 		);
 	}
 
+	// NPCs that nothing in this file spawns are roots: their spawn handler (e.g. a controller
+	// that arms its own bootstrap timer) is never reached through a spawn op, so seed it here.
+	$spawnedInFile = array();
+	foreach ($index as $idxKey => $entries) {
+		foreach ($entries as $entry) {
+			foreach (extract_control_ops_from_body($entry['body'], $locals, $rel, $entry['line_offset'], $flatArrays, $tupleTables, $extraTables) as $sop) {
+				if ($sop['op'] === 'spawn') {
+					$spawnedInFile[(int)$sop['to_npc_id']] = true;
+				}
+			}
+		}
+	}
+
 	// Seed all in-file signal/timer handlers so boss/governor unlock paths
 	// are covered even when only cross-linked by signals (dedupe via visited).
 	foreach ($eventsByNpc as $nid => $evs) {
+		if (isset($evs['spawn']) && !isset($spawnedInFile[(int)$nid])) {
+			$work[] = array(
+				'npc_id' => (int)$nid,
+				'event' => 'spawn',
+				'detail' => '',
+				'depth' => 0,
+				'trigger_kind' => 'spawn',
+				'trigger_detail' => 'spawn',
+			);
+		}
 		if (isset($evs['signal'])) {
 			$work[] = array(
 				'npc_id' => (int)$nid,
@@ -1022,15 +1048,22 @@ function extract_encounter_graph($text, $rel, &$hints = null) {
 
 		foreach ($index[$idxKey] as $entry) {
 			$body = $entry['body'];
-			// For timer handlers, optionally filter by timer name when detail set
-			if ($ev === 'timer' && $item['detail'] !== '' && $item['detail'] !== '*') {
-				$tname = $item['detail'];
-				if (stripos($body, '"' . $tname . '"') === false && stripos($body, "e.timer == \"" . $tname . "\"") === false) {
-					// Still process — Lua often uses if/elseif chains; whole body is fine
-				}
-			}
-			// For signal handlers with specific signal number, still process whole body
 			$ops = extract_control_ops_from_body($body, $locals, $rel, $entry['line_offset'], $flatArrays, $tupleTables, $extraTables);
+			// A shared timer handler (if e.timer == "a" ... elseif e.timer == "b") must only
+			// attribute ops inside its own branch to the timer that fired. Unbranched lines stay.
+			// Wildcard timer visits skip branch-owned ops: each owning timer is walked by name.
+			if ($ev === 'timer') {
+				$timerOwners = encounter_timer_branch_owners($body, $entry['line_offset'] + 1);
+				$timerFired = $item['detail'];
+				$timerNamed = $timerFired !== '' && $timerFired !== '*';
+				$ops = array_values(array_filter($ops, function ($op) use ($timerOwners, $timerFired, $timerNamed) {
+					$own = isset($timerOwners[(int)$op['line_no']]) ? $timerOwners[(int)$op['line_no']] : null;
+					if ($own === null) {
+						return true;
+					}
+					return $timerNamed && $own === $timerFired;
+				}));
+			}
 
 			foreach ($ops as $op) {
 				$tk = $item['trigger_kind'];
@@ -1066,7 +1099,7 @@ function extract_encounter_graph($text, $rel, &$hints = null) {
 						'to_npc_id' => $npcId,
 						'edge_kind' => 'timer_set',
 						'trigger_kind' => $tk,
-						'trigger_detail' => 'timer:' . $op['timer'],
+						'trigger_detail' => 'timer:' . $op['timer'] . (isset($op['ms']) && $op['ms'] !== null ? ';ms:' . (int)$op['ms'] : ''),
 						'call_kind' => '',
 						'x' => null, 'y' => null, 'z' => null, 'heading' => null,
 						'confidence' => 'literal',
@@ -1463,6 +1496,14 @@ function encounter_apply_clear_gates(&$edges, &$members, $masked, $locals, $flat
 			continue;
 		}
 		$info = $lineInfo[$line];
+		if ($edge['trigger_kind'] === 'timer') {
+			// Timer-armed spawn behind a qglobal branch (e.g. glyph vs rune): annotate the branch.
+			$qsuffix = encounter_qglobal_suffix($info['gate']);
+			if ($qsuffix !== '') {
+				$edges[$idx]['trigger_detail'] = $edge['trigger_detail'] . $qsuffix;
+			}
+			continue;
+		}
 		if ($edge['trigger_kind'] === 'death') {
 			$cb = isset($info['func']) ? $info['func'] : '';
 			$fromSet = ($cb !== '' && isset($deathNpcs[$cb])) ? array_keys($deathNpcs[$cb]) : array((int)$edge['from_npc_id']);
@@ -1490,6 +1531,67 @@ function encounter_apply_clear_gates(&$edges, &$members, $masked, $locals, $flat
 			$copy['trigger_kind'] = 'death';
 			$copy['trigger_detail'] = $detail;
 			$add($copy);
+		}
+	}
+
+	// Timer-chained spawns: a spawn armed by a timer that a signal handler sets inherits
+	// the clear gate of each death that sends that signal (e.g. all 10 members dead before
+	// the 46s glyph/rune timer). Copies are death-triggered, like the signal copies above.
+	$signalCallDetail = array();
+	foreach ($edges as $sedge) {
+		if ($sedge['edge_kind'] !== 'signal' || $sedge['trigger_kind'] !== 'death'
+			|| !preg_match('/^signal:(\d+)$/', (string)$sedge['trigger_detail'], $sgm)) {
+			continue;
+		}
+		$sline = isset($sedge['line_no']) ? (int)$sedge['line_no'] : 0;
+		if ($sline <= 0 || !isset($lineInfo[$sline]) || empty($lineInfo[$sline]['gate'])) {
+			continue;
+		}
+		$sig = (int)$sgm[1];
+		$sFromId = (int)$sedge['from_npc_id'];
+		$sFromSet = isset($signalFrom[$sig]) ? array_keys($signalFrom[$sig]) : array($sFromId);
+		$sDetail = encounter_clear_detail($lineInfo[$sline]['gate'], null, $sFromId, $spawnCounts, $sFromSet);
+		if ($sDetail !== '') {
+			$signalCallDetail[$sig][$sFromId] = $sDetail;
+		}
+	}
+	if (count($signalCallDetail) > 0) {
+		$timerSignals = array();
+		foreach ($funcs as $fn) {
+			foreach (explode("\n", $fn['body']) as $i => $tBodyLine) {
+				$tAbs = $fn['start_line'] + $i;
+				if (!isset($lineInfo[$tAbs]) || empty($lineInfo[$tAbs]['signal'])) {
+					continue;
+				}
+				if (preg_match('/\beq\.set_timer\s*\(\s*"([^"]+)"/i', $tBodyLine, $tmm)) {
+					$timerSignals[$tmm[1]][(int)$lineInfo[$tAbs]['signal']] = true;
+				}
+			}
+		}
+		foreach ($edges as $tedge) {
+			if ($tedge['trigger_kind'] !== 'timer'
+				|| ($tedge['edge_kind'] !== 'spawn2' && $tedge['edge_kind'] !== 'unique_spawn')
+				|| !preg_match('/^timer:([^;]+)/', (string)$tedge['trigger_detail'], $tnm)) {
+				continue;
+			}
+			$tname = $tnm[1];
+			if (!isset($timerSignals[$tname])) {
+				continue;
+			}
+			$tline = isset($tedge['line_no']) ? (int)$tedge['line_no'] : 0;
+			$tsuffix = ($tline > 0 && isset($lineInfo[$tline])) ? encounter_qglobal_suffix($lineInfo[$tline]['gate']) : '';
+			foreach ($timerSignals[$tname] as $tsig => $_) {
+				if (empty($signalCallDetail[$tsig])) {
+					continue;
+				}
+				foreach ($signalCallDetail[$tsig] as $tFromId => $tDetail) {
+					$tcopy = $tedge;
+					$tcopy['from_npc_id'] = (int)$tFromId;
+					$tcopy['trigger_kind'] = 'death';
+					$tcopy['trigger_detail'] = substr($tDetail . $tsuffix, 0, 64);
+					$add($tcopy);
+				}
+			}
 		}
 	}
 
@@ -1705,6 +1807,25 @@ function encounter_kill_spawn_tables($masked, $locals) {
 	return $map;
 }
 
+/**
+ * Absolute line => innermost enclosing e.timer == "name" branch, for a timer handler body.
+ * Lines outside any such branch are absent (treated as shared by every timer).
+ */
+function encounter_timer_branch_owners($body, $startLine) {
+	$owners = array();
+	$ctx = array('locals' => array(), 'lists' => array(), 'tuples' => array(), 'predicates' => array());
+	$pending = null;
+	encounter_walk_lines($body, $startLine, $ctx, $pending, function ($abs, $line, $stack) use (&$owners) {
+		for ($i = count($stack) - 1; $i >= 0; $i--) {
+			if (isset($stack[$i]['cond']) && preg_match('/e\.timer\s*==\s*"([^"]+)"/', $stack[$i]['cond'], $m)) {
+				$owners[$abs] = $m[1];
+				return;
+			}
+		}
+	});
+	return $owners;
+}
+
 function encounter_push_if(&$stack, $word, $cond, $ctx, $pendingList) {
 	if ($word === 'elseif') {
 		$top = count($stack) - 1;
@@ -1749,7 +1870,11 @@ function encounter_walk_lines($body, $startLine, $ctx, &$pendingList, $onLine) {
 			if ($word === 'else') {
 				$top = count($stack) - 1;
 				if ($top >= 0 && $stack[$top]['kind'] === 'if') {
-					$stack[$top]['gate'] = null;
+					// qglobal branches flip polarity for the else arm; other gate kinds still clear.
+					$elseGate = $stack[$top]['gate'];
+					$stack[$top]['gate'] = (is_array($elseGate) && isset($elseGate['kind']) && $elseGate['kind'] === 'qglobal')
+						? array_merge($elseGate, array('set' => !$elseGate['set']))
+						: null;
 					$stack[$top]['signal'] = null;
 					$stack[$top]['cond'] = '';
 				}
@@ -1853,6 +1978,20 @@ function encounter_if_frame($cond, $ctx, $ancestors, $pendingList) {
 }
 
 function encounter_gate_from_condition($cond, $ctx, $ancestors, $pendingList) {
+	// Single qglobal presence check (e.g. eq.get_qglobals().glyphed_dead ~= nil).
+	// Recorded as a branch selector only; it never counts as a clear gate.
+	if (!preg_match('/\b(and|or|not)\b/i', $cond)
+		&& preg_match('/get_qglobals\s*\(\s*\)\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*(~=|==)\s*nil/', $cond, $qm)) {
+		return array(
+			'kind' => 'qglobal',
+			'name' => $qm[1],
+			'set' => ($qm[2] === '~='),
+			'count' => null,
+			'total' => null,
+			'repop_min' => null,
+			'types' => array(),
+		);
+	}
 	if (preg_match_all('/\b([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)/', $cond, $calls)) {
 		foreach ($calls[1] as $name) {
 			if (isset($ctx['predicates'][$name]) && $ctx['predicates'][$name]['kind'] === 'list') {
@@ -1977,8 +2116,19 @@ function encounter_stack_snapshot($stack) {
 	);
 }
 
+/** ';if:NAME=set|unset' suffix for a qglobal branch gate, or '' for any other gate. */
+function encounter_qglobal_suffix($gate) {
+	if (!is_array($gate) || !isset($gate['kind']) || $gate['kind'] !== 'qglobal') {
+		return '';
+	}
+	return ';if:' . $gate['name'] . '=' . (!empty($gate['set']) ? 'set' : 'unset');
+}
+
 function encounter_clear_detail($gate, $spawnCount, $fromId, $spawnCounts, $typeFroms = null) {
 	if (!$gate) {
+		return '';
+	}
+	if ($gate['kind'] === 'qglobal') {
 		return '';
 	}
 	$count = isset($gate['count']) ? $gate['count'] : null;
