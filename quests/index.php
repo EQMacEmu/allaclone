@@ -124,16 +124,101 @@ if (!empty($qn['script_paths'])) {
 }
 print "</p>";
 
+quest_print_npc_encounter_section($db, $npc_id, $zone);
+
 if (map_txt_available($zone)) {
 	$mapInfo = fetch_npc_display_map_spawns($npc_id, $zone);
-	if (count($mapInfo['points']) > 0) {
-		if ($mapInfo['source'] === 'quest') {
+	$all_paths = (isset($_GET['paths']) && $_GET['paths'] === 'all');
+	$pathing = fetch_npc_map_pathing($npc_id, $zone, $all_paths);
+	$questSpawnPoints = array();
+	if (!quest_zone_skip_auto_spawn_map($zone)) {
+		$questSpawnPoints = fetch_npc_quest_spawn_map_points($npc_id, $zone);
+		// Merge escort/encounter pathing from non-wave memberships.
+		$encPathBags = array($pathing);
+		foreach (quest_npc_encounters($db, $npc_id, $zone) as $encRow) {
+			if (isset($encRow['role']) && $encRow['role'] === 'wave_type') {
+				continue;
+			}
+			$encData = fetch_encounter_map_data((int)$encRow['id'], $zone);
+			if (count($encData['pathPoints']) > 0 || count($encData['roamBoxes']) > 0) {
+				$encPathBags[] = $encData;
+			}
+		}
+		if (count($encPathBags) > 1) {
+			$mergedPaths = map_merge_pathing_bags($encPathBags);
+			$pathing['pathPoints'] = $mergedPaths['pathPoints'];
+			$pathing['roamBoxes'] = $mergedPaths['roamBoxes'];
+		}
+	}
+	$mapPoints = $mapInfo['points'];
+	if (count($questSpawnPoints) > 0) {
+		$mapPoints = $questSpawnPoints;
+		// Ensure focus NPC still has a ring when only siblings/encounter adds were plotted.
+		$hasFocus = false;
+		foreach ($mapPoints as $mpt) {
+			if (!empty($mpt['npc_id']) && (int)$mpt['npc_id'] === (int)$npc_id) {
+				$hasFocus = true;
+				break;
+			}
+		}
+		if (!$hasFocus && count($mapInfo['points']) > 0) {
+			foreach (map_enrich_focus_points($mapInfo['points'], $npc_id, $zone, true) as $fp) {
+				$mapPoints[] = $fp;
+			}
+		}
+	} else {
+		$mapPoints = map_enrich_focus_points($mapPoints, $npc_id, $zone, true);
+	}
+	$npcIdsOnMap = array();
+	foreach ($mapPoints as $mpt) {
+		if (!empty($mpt['npc_id'])) {
+			$npcIdsOnMap[(int)$mpt['npc_id']] = true;
+		}
+	}
+	$isEventMap = count($npcIdsOnMap) > 1;
+	$hasMap = count($mapPoints) > 0
+		|| count($pathing['pathPoints']) > 0
+		|| count($pathing['roamBoxes']) > 0;
+	if ($hasMap) {
+		if ($isEventMap) {
+			print "<h3>Quest event spawn map</h3>";
+			print "<p class='quest-note'>Spawn points from the shared quest event; click an orange sibling ring to open that NPC. Lines show scripted move_to destinations when present. Nearby NPCs (toggle) are other static DB spawns around these points.</p>";
+		} elseif ($mapInfo['source'] === 'quest') {
 			print "<h3>Quest spawn location</h3>";
 			print "<p class='quest-note'>No static spawn point in this zone; location taken from quest script spawn calls.</p>";
-		} else {
+		} elseif (count($mapInfo['points']) > 0 || count($questSpawnPoints) > 0) {
 			print "<h3>Spawn Map</h3>";
+		} else {
+			print "<h3>Quest pathing</h3>";
+			print "<p class='quest-note'>Scripted move_to destinations (no spawn point recorded for this NPC).</p>";
 		}
-		render_interactive_map($zone, $mapInfo['points']);
+		$quest_base = $root_url . 'quests/index.php?npc_id=' . (int)$npc_id . '&zone=' . rawurlencode($zone);
+		$exclude_ids = array($npc_id);
+		foreach ($mapPoints as $mpt) {
+			if (!empty($mpt['npc_id'])) {
+				$exclude_ids[] = (int)$mpt['npc_id'];
+			}
+		}
+		$map_opts = map_with_nearby_options(
+			$zone,
+			$mapPoints,
+			array(
+				'all_paths_url' => $quest_base . '&paths=all',
+				'npc_paths_url' => $quest_base,
+				'all_paths_active' => $all_paths,
+				'focus_npc_id' => (int)$npc_id,
+				'prefer_quest_focus' => true,
+			),
+			$exclude_ids
+		);
+		render_interactive_map(
+			$zone,
+			$mapPoints,
+			$pathing['pathPoints'],
+			$pathing['roamBoxes'],
+			'spawns',
+			$map_opts
+		);
 	}
 }
 
@@ -178,6 +263,10 @@ if ($tradeRes && mysqli_num_rows($tradeRes) > 0) {
 		print "<p><strong>Give:</strong> " . ($give ? implode(', ', $give) : '(none resolved)') . "</p>";
 		$rewards = array_merge(quest_trade_item_links($db, $tid, 'reward'), quest_trade_reward_extras($t));
 		print "<p><strong>Reward:</strong> " . ($rewards ? implode(', ', $rewards) : '(none extracted)') . "</p>";
+		$spawnBits = quest_trade_spawn_link_parts($db, $npc_id, $zone);
+		if (count($spawnBits) > 0) {
+			print "<p><strong>Spawns:</strong> " . implode(', ', $spawnBits) . "</p>";
+		}
 		$tradeHits = mysqli_query($db, "SELECT h.faction_id, h.delta, f.name AS faction_name
 			FROM $tbquestfactionhit h
 			LEFT JOIN $tbfactionlist f ON f.id=h.faction_id
@@ -257,6 +346,7 @@ if ($npcFactionId > 0) {
 	}
 }
 
+quest_print_npc_event_spawns($db, $npc_id, $zone);
 quest_print_npc_death_spawns($db, $npc_id, $zone);
 
 // Say branches

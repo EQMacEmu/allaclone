@@ -389,6 +389,8 @@ if (mysqli_num_rows($result) > 0) {
 		$query = "SELECT
 			$tbspawngroup.name as spawngroup,
 			$tbspawngroup.id as spawngroupID,
+			$tbspawngroup.despawn,
+			$tbspawngroup.despawn_timer,
 			$tbspawnentry.chance,
 			$tbspawn2.respawntime,
 			$tbspawn2.variance,
@@ -399,7 +401,8 @@ if (mysqli_num_rows($result) > 0) {
 			JOIN $tbspawn2 ON $tbspawnentry.spawngroupID = $tbspawn2.spawngroupID
 			WHERE $tbspawnentry.npcID = $id
 			$spawnentryfilter
-			GROUP BY $tbspawngroup.id, $tbspawngroup.name, $tbspawnentry.chance,
+			GROUP BY $tbspawngroup.id, $tbspawngroup.name, $tbspawngroup.despawn, $tbspawngroup.despawn_timer,
+				$tbspawnentry.chance,
 				$tbspawn2.respawntime, $tbspawn2.variance, $tbspawn2.boot_respawntime, $tbspawn2.boot_variance
 			ORDER BY $tbspawngroup.name
 			";
@@ -416,6 +419,8 @@ if (mysqli_num_rows($result) > 0) {
 				$variance = $sgrow["variance"];
 				$bootspawntime = $sgrow["boot_respawntime"];
 				$boot_variance = $sgrow["boot_variance"];
+				$despawn = (int)$sgrow["despawn"];
+				$despawn_timer = (int)$sgrow["despawn_timer"];
 				print "<li>";
 				print "<a href='spawngroup.php?id=$spawngroupID'>" . $sgrow["spawngroup"] . "</a> ($chance%)";
 				print "</li>";
@@ -437,6 +442,21 @@ if (mysqli_num_rows($result) > 0) {
 				}
 				$listid = $spawngroupID + $respawntime;
 				print "</li>";
+				if ($despawn != 0) {
+					print "<li>Depop (mode $despawn): ";
+					if ($despawn == 2 || $despawn == 4) {
+						print "timer " . translate_time($despawn_timer);
+						if ($variance) {
+							print " +/- " . translate_time($variance / 2);
+						}
+					} else {
+						print "after respawn period (" . translate_time($respawntime) . ")";
+						if ($variance) {
+							print " +/- " . translate_time($variance / 2);
+						}
+					}
+					print "</li>";
+				}
 				print "<li>";
 				$query = "SELECT
 					$tbspawn2.y,
@@ -467,7 +487,13 @@ if (mysqli_num_rows($result) > 0) {
 				print "</li>";
 			}
 		} else {
-			print "<p>This NPC has no spawn point.</p></ul>";
+			$scriptSpawned = false;
+			if (function_exists('quest_npc_encounters') && function_exists('quest_encounter_tables_ready') && quest_encounter_tables_ready($db)) {
+				$scriptSpawned = count(quest_npc_encounters($db, $id)) > 0;
+			}
+			print "<li>" . ($scriptSpawned
+				? "No fixed spawn point: a quest script creates this NPC (see the encounter section below)."
+				: "This NPC has no spawn point in this expansion.") . "</li>";
 		}
 		print "</ul>";
 	}
@@ -548,6 +574,18 @@ if ($npc["npc_spells_id"] > 0) {
 	}
 }
 
+if (function_exists('quest_print_npc_encounter_section') && function_exists('quest_encounter_tables_ready') && quest_encounter_tables_ready($db)) {
+	$encZone = '';
+	$encsForZone = function_exists('quest_npc_encounters') ? quest_npc_encounters($db, $id) : array();
+	if (count($encsForZone) > 0) {
+		$encZone = $encsForZone[0]['zone_short'];
+	} elseif (!empty($npc_map_short_name)) {
+		$encZone = $npc_map_short_name;
+	}
+	print "<div class='list-wrapper'>";
+	quest_print_npc_encounter_section($db, $id, $encZone);
+	print "</div>";
+}
 quest_print_npc_section($db, $id);
 
 // factions
@@ -607,16 +645,72 @@ if (mysqli_num_rows($result) > 0) {
 }
 
 // Interactive map uses the first spawn zone found for this NPC (multi-zone NPCs: one map only).
+// Fall back to quest_spawn zone when an NPC only spawns via Lua script (point or bounded area).
+if ($npc_map_short_name === '' && !empty($tbquestspawn) && function_exists('quest_tables_ready') && quest_tables_ready($db)) {
+	$qz = @mysqli_query($db, "SELECT zone_short FROM $tbquestspawn WHERE npc_id=" . (int)$id
+		. " AND (x IS NOT NULL OR min_x IS NOT NULL) LIMIT 1");
+	if ($qz && ($qzrow = mysqli_fetch_assoc($qz)) && !empty($qzrow['zone_short'])) {
+		$npc_map_short_name = (string)$qzrow['zone_short'];
+	}
+	if ($qz) {
+		mysqli_free_result($qz);
+	}
+}
 if ($npc_map_short_name !== '' && map_txt_available($npc_map_short_name)) {
 	$mapInfo = fetch_npc_display_map_spawns($id, $npc_map_short_name);
-	if (count($mapInfo['points']) > 0) {
-		if ($mapInfo['source'] === 'quest') {
+	$all_paths = (isset($_GET['paths']) && $_GET['paths'] === 'all');
+	$pathing = fetch_npc_map_pathing($id, $npc_map_short_name, $all_paths);
+	$has_spawn_boxes = false;
+	foreach ($pathing['roamBoxes'] as $rb) {
+		if (!empty($rb['kind']) && $rb['kind'] === 'spawn_box') {
+			$has_spawn_boxes = true;
+			break;
+		}
+	}
+	if (count($mapInfo['points']) > 0 || $has_spawn_boxes) {
+		if (count($mapInfo['points']) === 0 && $has_spawn_boxes) {
+			print "<h3>Quest spawn area</h3>";
+			print "<p class='quest-note'>No static spawn point in this zone; NPC spawns randomly inside the highlighted script area.</p>";
+		} elseif ($mapInfo['source'] === 'quest') {
 			print "<h3>Quest spawn location</h3>";
 			print "<p class='quest-note'>No static spawn point in this zone; location taken from quest script spawn calls.</p>";
 		} else {
 			print "<h3>Spawn Map</h3>";
 		}
-		render_interactive_map($npc_map_short_name, $mapInfo['points']);
+		$npc_paths_url = $root_url . 'npc.php?id=' . (int)$id;
+		$all_paths_url = $npc_paths_url . '&paths=all';
+		if (!empty($AllowQuestsNPC) && function_exists('quest_npc_detail_url') && function_exists('quest_tables_ready') && quest_tables_ready($db)) {
+			$qcheck = mysqli_query($db, "SELECT 1 FROM $tbquestnpc WHERE npc_id=" . (int)$id
+				. " AND zone_short='" . addslashes($npc_map_short_name) . "' LIMIT 1");
+			if ($qcheck && mysqli_num_rows($qcheck) > 0) {
+				print "<p class='map-quest-link'><a href='" . htmlspecialchars(quest_npc_detail_url($id, $npc_map_short_name))
+					. "'>Quest details for this spawn zone</a></p>";
+			}
+			if ($qcheck) {
+				mysqli_free_result($qcheck);
+			}
+		}
+		$map_points = map_enrich_focus_points($mapInfo['points'], $id, $npc_map_short_name, false);
+		$map_opts = map_with_nearby_options(
+			$npc_map_short_name,
+			$map_points,
+			array(
+				'all_paths_url' => $all_paths_url,
+				'npc_paths_url' => $npc_paths_url,
+				'all_paths_active' => $all_paths,
+				'focus_npc_id' => (int)$id,
+				'push_state_npc' => true,
+			),
+			array($id)
+		);
+		render_interactive_map(
+			$npc_map_short_name,
+			$map_points,
+			$pathing['pathPoints'],
+			$pathing['roamBoxes'],
+			'spawns',
+			$map_opts
+		);
 	}
 }
 

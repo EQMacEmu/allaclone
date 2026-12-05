@@ -2,7 +2,7 @@
  * Allaclone Brewall map viewer (Konva).
  * Map-file coords are Brewall model space: canvas = (-spawn2.x, -spawn2.y).
  * Mouseover /loc: X = -canvasX, Y = -canvasY.
- * Z-fade mirrors Zeal ZoneMap autofade: opacity vs focus Z (spawn/succor).
+ * Z-fade reduces off-level opacity relative to focus Z (spawn / succor height).
  */
 (function (global) {
   'use strict';
@@ -11,7 +11,7 @@
   var MAX_SCALE = 8;
   // Smallest area (map units) framed around spawn points so a lone spawn keeps surrounding context.
   var MIN_SPAWN_FRAME = 600;
-  // Match Zeal ZoneMap defaults (kDefaultZLevelHeightScale / MapFadedZLevelAlpha).
+  // Z band height (map units) and default faded opacity for off-level geometry.
   var Z_HEIGHT_SCALE = 10;
   // Stepped off-level opacity % (null = off). Dense in the useful 0–20 band.
   var Z_FADE_STEPS = [0, 5, 10, 15, 20, 50, null];
@@ -26,7 +26,7 @@
   var SPAWN_MIN_SCREEN_PX = 12;
   var SPAWN_MAX_SCREEN_PX = 30;
   var INVALID_LEVEL_ID = -128;
-  // Brewall mapping-standards colors → level ids (Zeal maps_to_cpp.py).
+  // Brewall mapping-standards colors → discrete floor / level ids.
   var BREWALL_LEVEL_LUT = {
     '255,168,102': 6,
     '204,102,0': 5,
@@ -88,7 +88,64 @@
 
   function spawnToCanvas(spawn) {
     // spawn.x / spawn.y are spawn2 (loc X / loc Y)
-    return { x: -Number(spawn.x), y: -Number(spawn.y), z: spawn.z, label: spawn.label || '' };
+    var out = {
+      x: -Number(spawn.x),
+      y: -Number(spawn.y),
+      z: spawn.z,
+      label: spawn.label || '',
+      npc_id: spawn.npc_id ? Number(spawn.npc_id) : 0,
+      url: spawn.url || '',
+      kind: spawn.kind || '',
+      note: spawn.note || ''
+    };
+    if (spawn.dist != null && isFinite(Number(spawn.dist))) {
+      out.dist = Number(spawn.dist);
+    }
+    var keys = ['aggroradius', 'assistradius', 'npc_faction_id', 'primary_faction_id', 'ignore_primary_assist'];
+    for (var i = 0; i < keys.length; i++) {
+      var k = keys[i];
+      if (spawn[k] != null && isFinite(Number(spawn[k]))) {
+        out[k] = Number(spawn[k]);
+      }
+    }
+    if (out.aggroradius == null || !(out.aggroradius > 0)) out.aggroradius = 70;
+    if (out.assistradius == null || !(out.assistradius > 0)) out.assistradius = out.aggroradius;
+    return out;
+  }
+
+  function xyDist(a, b) {
+    if (!a || !b) return Infinity;
+    var dx = a.x - b.x;
+    var dy = a.y - b.y;
+    return Math.sqrt(dx * dx + dy * dy);
+  }
+
+  /** Assist link: same npc_faction_id, or shared primary faction when neither ignores assist. */
+  function assistFactionCompatible(a, b) {
+    if (!a || !b) return false;
+    var af = Number(a.npc_faction_id) || 0;
+    var bf = Number(b.npc_faction_id) || 0;
+    if (af > 0 && af === bf) return true;
+    var ap = Number(a.primary_faction_id) || 0;
+    var bp = Number(b.primary_faction_id) || 0;
+    if (ap <= 0 || ap !== bp) return false;
+    return (Number(a.ignore_primary_assist) || 0) === 0
+      && (Number(b.ignore_primary_assist) || 0) === 0;
+  }
+
+  function isAssistLinked(a, b) {
+    if (!a || !b || !a.npc_id || !b.npc_id) return false;
+    // Same npc_types.id at different spawn points can still social within assist range.
+    if (a.npc_id === b.npc_id) {
+      if (a.x === b.x && a.y === b.y && a.z === b.z) return false;
+    } else if (!assistFactionCompatible(a, b)) {
+      return false;
+    }
+    var ra = Number(a.assistradius) || 0;
+    var rb = Number(b.assistradius) || 0;
+    var thresh = Math.max(ra, rb);
+    if (!(thresh > 0)) return false;
+    return xyDist(a, b) <= thresh;
   }
 
   function emptyBounds() {
@@ -123,7 +180,7 @@
     return pct == null ? 'off' : pct + '%';
   }
 
-  /** Zeal render_get_line_color_and_opacity autofade: distance of focusZ to [z0,z1]. */
+  /** Opacity from distance of focusZ to the line's [z0, z1] band. */
   function lineOpacity(z0, z1, focusZ, scale, faded) {
     if (!hasFiniteZ(focusZ) || !hasFiniteZ(z0) || !hasFiniteZ(z1)) return 1;
     var lineMax = Math.max(z0, z1);
@@ -236,14 +293,69 @@
     this.mapBaseUrl = this.opts.mapBaseUrl || 'map_txt/';
     this.layerFiles = this.opts.layerFiles || [];
     this.spawnPoints = (this.opts.spawnPoints || []).map(spawnToCanvas);
+    var nearbySrc = this.opts.nearbyPoints || [];
+    if ((!nearbySrc || !nearbySrc.length) && this.opts.nearbyPointsKey &&
+        global.AllacloneNearbyPools &&
+        global.AllacloneNearbyPools[this.opts.nearbyPointsKey]) {
+      nearbySrc = global.AllacloneNearbyPools[this.opts.nearbyPointsKey];
+    }
+    var nearbyExclude = {};
+    if (this.opts.nearbyExcludeNpcIds && this.opts.nearbyExcludeNpcIds.length) {
+      for (var ex = 0; ex < this.opts.nearbyExcludeNpcIds.length; ex++) {
+        nearbyExclude[Number(this.opts.nearbyExcludeNpcIds[ex]) || 0] = true;
+      }
+    }
+    if (nearbySrc && nearbySrc.length && nearbyExclude) {
+      var filteredNearby = [];
+      for (var ni = 0; ni < nearbySrc.length; ni++) {
+        var npt = nearbySrc[ni];
+        var nnid = npt && npt.npc_id != null ? Number(npt.npc_id) : 0;
+        if (nnid && nearbyExclude[nnid]) continue;
+        filteredNearby.push(npt);
+      }
+      nearbySrc = filteredNearby;
+    }
+    this.nearbyPointsAll = (nearbySrc || []).map(spawnToCanvas);
+    this.nearbyMinRange = Number(this.opts.nearbyMinRange);
+    if (!isFinite(this.nearbyMinRange) || this.nearbyMinRange < 0) this.nearbyMinRange = 0;
+    this.nearbyMaxRange = Number(this.opts.nearbyMaxRange);
+    if (!isFinite(this.nearbyMaxRange) || this.nearbyMaxRange < this.nearbyMinRange) {
+      this.nearbyMaxRange = 5000;
+    }
+    this.nearbyRange = Number(this.opts.nearbyDefaultRange);
+    if (!isFinite(this.nearbyRange)) this.nearbyRange = 100;
+    if (this.nearbyRange < this.nearbyMinRange) this.nearbyRange = this.nearbyMinRange;
+    if (this.nearbyRange > this.nearbyMaxRange) this.nearbyRange = this.nearbyMaxRange;
+    this.nearbyEnabled = !!(this.opts.nearbyEnabled && this.nearbyPointsAll.length);
+    this.nearbyFiltered = [];
+    this.nearbySelected = -1;
+    this._nearbyToggleBtn = null;
+    this._nearbyHoverTip = null;
+    this._spawnHoverTip = null;
+    this.agroCirclesEnabled = false;
+    this.agroLayer = null;
+    this.selectedPt = null;
+    this.zoneShort = this.opts.zoneShort || '';
+    this.mapFocusUrl = this.opts.mapFocusUrl || '';
+    this.activeNpcId = Number(this.opts.focusNpcId) || 0;
+    this.focusLabel = '';
+    this.focusUrl = '';
+    this.pageNpcId = Number(this.opts.focusNpcId) || 0;
+    this.pushStateNpc = !!this.opts.pushStateNpc;
+    this.preferQuestFocus = !!this.opts.preferQuestFocus;
+    this.allPathsActive = !!this.opts.allPathsActive;
+    this.adoptInFlight = false;
     this.pathPoints = this.opts.pathPoints || {};
     this.roamBoxes = this.opts.roamBoxes || [];
+    this.pathsVisible = this.opts.showPaths !== false;
     this.fit = this.opts.fit === 'zone' ? 'zone' : 'spawns';
     this.strokeWidth = 2;
     this.wheelActive = false;
     this.fileLayers = {};
     this.spawnRings = [];
     this.spawnLabelNodes = [];
+    this.nearbyRings = [];
+    this.nearbyLabelNodes = [];
     this.spawnAnim = null;
     this.bounds = emptyBounds();
     this.focusSpawnIndex = -1;
@@ -258,8 +370,35 @@
     this.focusZ = this._defaultFocusZ();
     this._initStage();
     this._bindControls();
+    this._initFocusMetaFromSpawns();
+    this._syncFocusLabelUi();
     this._loadAll();
   }
+
+  AllacloneMap.prototype._initFocusMetaFromSpawns = function () {
+    for (var i = 0; i < this.spawnPoints.length; i++) {
+      var pt = this.spawnPoints[i];
+      if (!pt.npc_id) continue;
+      if (!this.activeNpcId) this.activeNpcId = pt.npc_id;
+      if (pt.npc_id === this.activeNpcId) {
+        if (pt.url) this.focusUrl = pt.url;
+        if (pt.label) this.focusLabel = pt.label;
+        this.selectedPt = pt;
+        break;
+      }
+      if (!this.focusUrl && pt.url) this.focusUrl = pt.url;
+      if (!this.focusLabel && pt.label) this.focusLabel = pt.label;
+    }
+    if (!this.focusLabel && this.activeNpcId) {
+      this.focusLabel = 'NPC ' + this.activeNpcId;
+    }
+    if (!this.selectedPt && this.spawnPoints.length > 0) {
+      this.selectedPt = this.spawnPoints[0];
+      if (this.selectedPt.npc_id) this.activeNpcId = this.selectedPt.npc_id;
+      if (this.selectedPt.label) this.focusLabel = this.selectedPt.label;
+      if (this.selectedPt.url) this.focusUrl = this.selectedPt.url;
+    }
+  };
 
   AllacloneMap.prototype._defaultFocusZ = function () {
     var i;
@@ -315,9 +454,13 @@
 
     this.gridLayer = new Konva.Layer({ name: 'grid', listening: false });
     this.pathLayer = new Konva.Layer({ name: 'paths', listening: false });
+    this.nearbyLayer = new Konva.Layer({ name: 'nearby', visible: false });
+    this.agroLayer = new Konva.Layer({ name: 'agro', visible: false, listening: false });
     this.spawnLayer = new Konva.Layer({ name: 'spawns' });
     this.stage.add(this.gridLayer);
     this.stage.add(this.pathLayer);
+    this.stage.add(this.nearbyLayer);
+    this.stage.add(this.agroLayer);
     this.stage.add(this.spawnLayer);
 
     this._coordEl = document.createElement('div');
@@ -357,12 +500,86 @@
       self._zoomAt({ x: e.clientX - rect.left, y: e.clientY - rect.top }, e.deltaY > 0 ? 0.9 : 1.1);
     }, { passive: false });
 
+    // Pinch-to-zoom (two-finger) for touch devices.
+    this._pinchDist = 0;
+    this.container.addEventListener('touchstart', function (e) {
+      if (e.touches.length === 2) {
+        self._setWheelActive(true);
+        self._pinchDist = touchDistance(e.touches[0], e.touches[1]);
+      }
+    }, { passive: true });
+    this.container.addEventListener('touchmove', function (e) {
+      if (e.touches.length !== 2 || !(self._pinchDist > 0)) return;
+      e.preventDefault();
+      var dist = touchDistance(e.touches[0], e.touches[1]);
+      if (!(dist > 0) || !(self._pinchDist > 0)) return;
+      var factor = dist / self._pinchDist;
+      self._pinchDist = dist;
+      var rect = self.container.getBoundingClientRect();
+      var mid = {
+        x: ((e.touches[0].clientX + e.touches[1].clientX) / 2) - rect.left,
+        y: ((e.touches[0].clientY + e.touches[1].clientY) / 2) - rect.top
+      };
+      self._zoomAt(mid, factor);
+    }, { passive: false });
+    this.container.addEventListener('touchend', function (e) {
+      if (e.touches.length < 2) self._pinchDist = 0;
+    }, { passive: true });
+
+    // Keyboard: arrows pan, +/- zoom, 0 resets (container is focusable).
+    this.container.addEventListener('keydown', function (e) {
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+      var step = 60;
+      var handled = true;
+      switch (e.key) {
+        case 'ArrowLeft': self.stage.x(self.stage.x() + step); break;
+        case 'ArrowRight': self.stage.x(self.stage.x() - step); break;
+        case 'ArrowUp': self.stage.y(self.stage.y() + step); break;
+        case 'ArrowDown': self.stage.y(self.stage.y() - step); break;
+        case '+': case '=': self._zoomCenter(1.2); break;
+        case '-': case '_': self._zoomCenter(1 / 1.2); break;
+        case '0': self._fitView(); break;
+        default: handled = false;
+      }
+      if (!handled) return;
+      e.preventDefault();
+      self.stage.batchDraw();
+    });
+
+    // Touch: a one-finger swipe over a tall map would trap page scrolling, so on touch screens the
+    // map starts "locked" (page scrolls normally) and a tap on the overlay unlocks it.
+    var coarse = global.matchMedia && global.matchMedia('(pointer: coarse)').matches;
+    if (coarse) {
+      this.container.classList.add('map-touch-locked');
+      var gate = document.createElement('button');
+      gate.type = 'button';
+      gate.className = 'map-touch-gate';
+      gate.textContent = 'Tap to move the map';
+      gate.addEventListener('click', function () {
+        self.container.classList.remove('map-touch-locked');
+        self._setWheelActive(true);
+        if (gate.parentNode) gate.parentNode.removeChild(gate);
+      });
+      this.container.appendChild(gate);
+      document.addEventListener('touchstart', function (e) {
+        if (self.container.contains(e.target) || self.container.classList.contains('map-touch-locked')) return;
+        self.container.classList.add('map-touch-locked');
+        if (!gate.parentNode) self.container.appendChild(gate);
+      }, { passive: true });
+    }
+
     var resizeTimer = null;
     global.addEventListener('resize', function () {
       clearTimeout(resizeTimer);
       resizeTimer = setTimeout(function () { self._resize(); }, 100);
     });
   };
+
+  function touchDistance(a, b) {
+    var dx = a.clientX - b.clientX;
+    var dy = a.clientY - b.clientY;
+    return Math.sqrt(dx * dx + dy * dy);
+  }
 
   AllacloneMap.prototype._setWheelActive = function (active) {
     this.wheelActive = active;
@@ -383,6 +600,15 @@
     });
     this._syncSpawnScreenScale(1);
     this.stage.batchDraw();
+  };
+
+  /** Zoom toward the center of the map container (for +/- buttons). */
+  AllacloneMap.prototype._zoomCenter = function (factor) {
+    if (!this.stage || !this.container) return;
+    this._zoomAt({
+      x: this.container.clientWidth / 2,
+      y: this.container.clientHeight / 2
+    }, factor);
   };
 
   AllacloneMap.prototype._resize = function () {
@@ -419,11 +645,24 @@
     }
     for (var t = 0; t < this.spawnLabelNodes.length; t++) {
       var lab = this.spawnLabelNodes[t];
+      var boxAnchor = lab.getAttr('spawnBoxAnchor');
+      if (boxAnchor) {
+        var inv = 1 / stageScale;
+        lab.scale({ x: inv, y: inv });
+        lab.position({ x: boxAnchor.x + 6 * inv, y: boxAnchor.y + 6 * inv });
+        continue;
+      }
       var idx = lab.getAttr('spawnIndex');
       var pt = this.spawnPoints[idx];
       if (!pt) continue;
       lab.scale({ x: scale, y: scale });
       lab.position({ x: pt.x + labelOff, y: pt.y - labelUp });
+    }
+    for (var nr = 0; nr < this.nearbyRings.length; nr++) {
+      this.nearbyRings[nr].scale({ x: scale, y: scale });
+    }
+    if (this._nearbyHoverTip) {
+      this._nearbyHoverTip.scale({ x: scale, y: scale });
     }
   };
 
@@ -445,6 +684,28 @@
     if (animToggle) {
       animToggle.addEventListener('change', function () {
         self._setSpawnAnim(!!animToggle.checked);
+      });
+    }
+
+    var pathsToggle = root.querySelector('[data-map-control="paths"]');
+    if (pathsToggle) {
+      self.pathsVisible = !!pathsToggle.checked;
+      pathsToggle.addEventListener('change', function () {
+        self.pathsVisible = !!pathsToggle.checked;
+        if (self.pathLayer) {
+          self.pathLayer.visible(self.pathsVisible);
+          self.stage.batchDraw();
+        }
+      });
+    }
+
+    var allPathsToggle = root.querySelector('[data-map-control="all-paths"]');
+    if (allPathsToggle) {
+      allPathsToggle.addEventListener('change', function () {
+        var href = allPathsToggle.getAttribute('data-map-href');
+        if (href) {
+          window.location.href = href;
+        }
       });
     }
 
@@ -487,6 +748,54 @@
     if (reset) {
       reset.addEventListener('click', function () {
         self._fitView();
+      });
+    }
+
+    var zoomIn = root.querySelector('[data-map-control="zoom-in"]');
+    if (zoomIn) {
+      zoomIn.addEventListener('click', function () {
+        self._setWheelActive(true);
+        self._zoomCenter(1.2);
+      });
+    }
+    var zoomOut = root.querySelector('[data-map-control="zoom-out"]');
+    if (zoomOut) {
+      zoomOut.addEventListener('click', function () {
+        self._setWheelActive(true);
+        self._zoomCenter(1 / 1.2);
+      });
+    }
+
+    var nearbyToggle = root.querySelector('[data-map-control="nearby"]');
+    var nearbyRange = root.querySelector('[data-map-control="nearby-range"]');
+    var nearbyRangeVal = root.querySelector('[data-map-control="nearby-range-value"]');
+    this._nearbyToggleBtn = nearbyToggle;
+    if (nearbyToggle) {
+      this._syncNearbyToggleUi();
+      nearbyToggle.addEventListener('click', function () {
+        self.nearbyEnabled = !self.nearbyEnabled;
+        self._syncNearbyToggleUi();
+        self._refreshNearby();
+      });
+    }
+    if (nearbyRange) {
+      nearbyRange.addEventListener('input', function () {
+        var v = parseInt(nearbyRange.value, 10);
+        if (!isFinite(v)) return;
+        if (v < self.nearbyMinRange) v = self.nearbyMinRange;
+        if (v > self.nearbyMaxRange) v = self.nearbyMaxRange;
+        self.nearbyRange = v;
+        if (nearbyRangeVal) nearbyRangeVal.textContent = String(v);
+        if (self.nearbyEnabled) self._refreshNearby();
+      });
+    }
+    var agroToggle = root.querySelector('[data-map-control="agro-circles"]');
+    if (agroToggle) {
+      this.agroCirclesEnabled = !!agroToggle.checked;
+      agroToggle.addEventListener('change', function () {
+        self.agroCirclesEnabled = !!agroToggle.checked;
+        self._drawAgroCircles();
+        if (self.stage) self.stage.batchDraw();
       });
     }
 
@@ -671,6 +980,431 @@
     }
     this._enableZFade();
     this._applyZFade();
+    if (this.nearbyEnabled) this._refreshNearby();
+  };
+
+  AllacloneMap.prototype._setNearbyChromeVisible = function (on) {
+    var root = this._controlsRoot();
+    if (!root) return;
+    var nodes = root.querySelectorAll(
+      '.map-nearby-range, .map-nearby-focus-inline, .map-agro-circles'
+    );
+    for (var i = 0; i < nodes.length; i++) {
+      if (on) nodes[i].removeAttribute('hidden');
+      else nodes[i].setAttribute('hidden', 'hidden');
+    }
+  };
+
+  AllacloneMap.prototype._syncNearbyToggleUi = function () {
+    var btn = this._nearbyToggleBtn;
+    if (!btn) return;
+    if (this.nearbyEnabled) {
+      btn.textContent = 'Hide nearby';
+      btn.setAttribute('aria-pressed', 'true');
+      btn.classList.add('is-active');
+    } else {
+      btn.textContent = 'Show nearby';
+      btn.setAttribute('aria-pressed', 'false');
+      btn.classList.remove('is-active');
+    }
+    this._setNearbyChromeVisible(!!this.nearbyEnabled);
+  };
+
+  AllacloneMap.prototype._focusAnchorPoint = function () {
+    if (this.focusSpawnIndex >= 0 && this.focusSpawnIndex < this.spawnPoints.length) {
+      return this.spawnPoints[this.focusSpawnIndex];
+    }
+    return this.spawnPoints.length > 0 ? this.spawnPoints[0] : null;
+  };
+
+  AllacloneMap.prototype._openSpawnUrl = function (pt) {
+    if (pt && pt.url) {
+      window.location.href = pt.url;
+    }
+  };
+
+  AllacloneMap.prototype._onPrimarySpawnClick = function (index, ev) {
+    var pt = this.spawnPoints[index];
+    if (!pt) return;
+    if (ev && (ev.ctrlKey || ev.metaKey) && pt.url) {
+      window.open(pt.url, '_blank');
+      return;
+    }
+    this._setSelectedPoint(pt);
+    this._setFocusFromSpawn(index);
+  };
+
+  AllacloneMap.prototype._setSelectedPoint = function (pt) {
+    if (!pt) return;
+    this.selectedPt = pt;
+    this._userPicked = true;
+    if (pt.npc_id) this.activeNpcId = pt.npc_id;
+    this.focusLabel = pt.label || (pt.npc_id ? ('NPC ' + pt.npc_id) : '—');
+    this.focusUrl = pt.url || '';
+    this.nearbySelected = -1;
+    for (var i = 0; i < this.nearbyFiltered.length; i++) {
+      if (pt.npc_id && this.nearbyFiltered[i].npc_id === pt.npc_id) {
+        this.nearbySelected = i;
+        break;
+      }
+    }
+    this._syncFocusLabelUi();
+    this._drawSpawns();
+    this._drawNearby();
+    this._drawAgroCircles();
+    this._applyZFade();
+    if (this.stage) this.stage.batchDraw();
+  };
+
+  AllacloneMap.prototype._controlsRoot = function () {
+    return document.getElementById(this.opts.controlsId || 'map-controls');
+  };
+
+  AllacloneMap.prototype._syncFocusLabelUi = function () {
+    // The readout sits under the map (not in the toolbar) and stays hidden until a ring is picked,
+    // so tapping a ring on a phone shows what it is without needing hover.
+    var root = this.opts.selectionId ? document.getElementById(this.opts.selectionId) : null;
+    if (!root) return;
+    root.hidden = !this._userPicked;
+    var lab = root.querySelector('[data-map-control="focus-label"]');
+    var note = root.querySelector('[data-map-control="focus-note"]');
+    var open = root.querySelector('[data-map-control="focus-open"]');
+    if (lab) lab.textContent = this.focusLabel || (this.activeNpcId ? ('NPC ' + this.activeNpcId) : '—');
+    if (note) {
+      var n = this.selectedPt && this.selectedPt.note ? this.selectedPt.note : '';
+      note.textContent = n;
+      note.style.display = n ? '' : 'none';
+    }
+    if (open) {
+      if (this.focusUrl) {
+        open.href = this.focusUrl;
+        open.style.display = '';
+      } else {
+        open.removeAttribute('href');
+        open.style.display = 'none';
+      }
+    }
+  };
+
+  AllacloneMap.prototype._focusZFromPoint = function (pt) {
+    if (!pt || !hasFiniteZ(pt.z)) return;
+    this.focusZ = pt.z;
+    var floorIdx = this._bestFloorIndexForSpawn(pt);
+    if (floorIdx >= 0) {
+      var floor = this.mapFloors[floorIdx];
+      this.focusFloorIndex = floorIdx;
+      this.focusLevelId = floor.kind === 'level' ? floor.id : null;
+      if (floor.kind === 'z') this.focusLevelId = null;
+      this._syncZFocusSelect();
+    }
+    this._enableZFade();
+  };
+
+  AllacloneMap.prototype._adoptFocusNpc = function (npcId, hintPt) {
+    npcId = Number(npcId) || 0;
+    if (!npcId) return;
+    if (!this.mapFocusUrl || !this.zoneShort) {
+      if (hintPt) this._focusZFromPoint(hintPt);
+      this._drawNearby();
+      this._syncNearbyList();
+      this._applyZFade();
+      return;
+    }
+    if (npcId === this.activeNpcId && this.spawnPoints.length &&
+        Number(this.spawnPoints[0].npc_id) === npcId) {
+      if (hintPt) this._focusZFromPoint(hintPt);
+      this._drawNearby();
+      this._syncNearbyList();
+      this._applyZFade();
+      return;
+    }
+    if (this.adoptInFlight) return;
+    this.adoptInFlight = true;
+    var url = this.mapFocusUrl
+      + '?npc_id=' + encodeURIComponent(String(npcId))
+      + '&zone=' + encodeURIComponent(this.zoneShort);
+    if (this.allPathsActive) url += '&paths=all';
+    if (this.preferQuestFocus) url += '&quest=1';
+    var self = this;
+    fetch(url, { credentials: 'same-origin' })
+      .then(function (res) { return res.json(); })
+      .then(function (data) {
+        self.adoptInFlight = false;
+        if (!data || !data.ok) return;
+        self._applyFocusPayload(data);
+      })
+      .catch(function () {
+        self.adoptInFlight = false;
+      });
+  };
+
+  AllacloneMap.prototype._applyFocusPayload = function (data) {
+    this.activeNpcId = Number(data.npc_id) || 0;
+    this.focusLabel = data.label || ('NPC ' + this.activeNpcId);
+    this.focusUrl = data.url || '';
+    this.spawnPoints = (data.spawnPoints || []).map(spawnToCanvas);
+    this.pathPoints = data.pathPoints || {};
+    this.roamBoxes = data.roamBoxes || [];
+    this.nearbyPointsAll = (data.nearbyPoints || []).map(spawnToCanvas);
+    this.nearbySelected = -1;
+
+    var hasPathData = false;
+    if (this.pathPoints && typeof this.pathPoints === 'object') {
+      for (var k in this.pathPoints) {
+        if (Object.prototype.hasOwnProperty.call(this.pathPoints, k)) {
+          hasPathData = true;
+          break;
+        }
+      }
+    }
+    if (this.roamBoxes && this.roamBoxes.length) hasPathData = true;
+    if (data.showPaths) hasPathData = true;
+
+    var root = document.getElementById(this.opts.controlsId || 'map-controls');
+    var pathsToggle = root ? root.querySelector('[data-map-control="paths"]') : null;
+    if (hasPathData) {
+      this.pathsVisible = true;
+      if (pathsToggle) pathsToggle.checked = true;
+    }
+
+    this._drawSpawns();
+    if (this.pathLayer) {
+      this.pathLayer.destroyChildren();
+      this._drawPaths();
+      this._drawRoamBoxes();
+      this.pathLayer.visible(this.pathsVisible);
+    }
+    this.focusSpawnIndex = -1;
+    if (this.spawnPoints.length) {
+      this._setFocusFromSpawn(0);
+    }
+    this._syncFocusLabelUi();
+    this._refreshNearby();
+    this._syncNearbyToggleUi();
+
+    if (this.pushStateNpc && this.focusUrl && this.focusUrl.indexOf('npc.php') >= 0) {
+      try {
+        history.pushState({ allacloneMapNpc: this.activeNpcId }, '', this.focusUrl);
+      } catch (e) { /* ignore */ }
+    }
+
+    if (this.stage) this.stage.batchDraw();
+  };
+
+  AllacloneMap.prototype._refreshNearby = function () {
+    if (!this.nearbyEnabled || !this.nearbyPointsAll.length) {
+      this.nearbyFiltered = [];
+      this.nearbySelected = -1;
+      this._nearbyHoverTip = null;
+      if (this.nearbyLayer) {
+        this.nearbyLayer.visible(false);
+        this.nearbyLayer.destroyChildren();
+      }
+      this.nearbyRings = [];
+      this.nearbyLabelNodes = [];
+      this._drawAgroCircles();
+      this._syncNearbyList();
+      if (this.stage) this.stage.batchDraw();
+      return;
+    }
+
+    var anchors = this.spawnPoints || [];
+    var range = this.nearbyRange;
+    var showAll = range >= this.nearbyMaxRange;
+    var filtered = [];
+    for (var i = 0; i < this.nearbyPointsAll.length; i++) {
+      var npt = this.nearbyPointsAll[i];
+      var d = Infinity;
+      for (var a = 0; a < anchors.length; a++) {
+        var ad = xyDist(anchors[a], npt);
+        if (ad < d) d = ad;
+      }
+      if (!(d < Infinity) && npt.dist != null && isFinite(npt.dist)) {
+        d = npt.dist;
+      }
+      if (showAll || d <= range) {
+        filtered.push({
+          x: npt.x,
+          y: npt.y,
+          z: npt.z,
+          label: npt.label,
+          npc_id: npt.npc_id,
+          url: npt.url,
+          kind: npt.kind || 'nearby',
+          dist: d,
+          aggroradius: npt.aggroradius,
+          assistradius: npt.assistradius,
+          npc_faction_id: npt.npc_faction_id,
+          primary_faction_id: npt.primary_faction_id,
+          ignore_primary_assist: npt.ignore_primary_assist
+        });
+      }
+    }
+    filtered.sort(function (a, b) {
+      if (a.dist === b.dist) return (a.label || '').localeCompare(b.label || '');
+      return a.dist - b.dist;
+    });
+    this.nearbyFiltered = filtered;
+    this.nearbySelected = -1;
+    if (this.selectedPt && this.selectedPt.npc_id) {
+      for (var s = 0; s < filtered.length; s++) {
+        if (filtered[s].npc_id === this.selectedPt.npc_id) {
+          this.nearbySelected = s;
+          break;
+        }
+      }
+    }
+
+    this._drawNearby();
+    this._drawAgroCircles();
+    this._syncNearbyList();
+    this._applyZFade();
+    if (this.stage) this.stage.batchDraw();
+  };
+
+  AllacloneMap.prototype._clearNearbyHoverTip = function () {
+    if (this._nearbyHoverTip) {
+      this._nearbyHoverTip.destroy();
+      this._nearbyHoverTip = null;
+    }
+  };
+
+  AllacloneMap.prototype._showNearbyHoverTip = function (pt) {
+    if (!this.nearbyLayer || !pt) return;
+    this._clearNearbyHoverTip();
+    var name = pt.label || (pt.npc_id ? ('NPC ' + pt.npc_id) : 'Nearby');
+    var parts = [name];
+    if (pt.dist != null && isFinite(pt.dist)) parts.push('dist ' + Math.round(pt.dist));
+    if (pt.aggroradius != null) parts.push('agro ' + Math.round(pt.aggroradius));
+    if (pt.assistradius != null) parts.push('assist ' + Math.round(pt.assistradius));
+    var tip = new Konva.Text({
+      x: pt.x + 18,
+      y: pt.y - 22,
+      text: parts.join(' · '),
+      fontSize: 13,
+      fontStyle: 'bold',
+      fill: '#04384f',
+      listening: false
+    });
+    // Keep tip roughly screen-sized while zoomed.
+    var inv = 1;
+    if (this.stage) {
+      var s = this.stage.scaleX();
+      if (s && isFinite(s) && s > 0) inv = 1 / s;
+    }
+    tip.scale({ x: inv, y: inv });
+    this.nearbyLayer.add(tip);
+    tip.moveToTop();
+    this._nearbyHoverTip = tip;
+    if (this.stage) this.stage.batchDraw();
+  };
+
+  AllacloneMap.prototype._drawAgroCircles = function () {
+    if (!this.agroLayer) return;
+    this.agroLayer.destroyChildren();
+    if (!this.agroCirclesEnabled || !this.nearbyEnabled || !this.selectedPt) {
+      this.agroLayer.visible(false);
+      return;
+    }
+    var pt = this.selectedPt;
+    var aggro = Number(pt.aggroradius) || 70;
+    var assist = Number(pt.assistradius) || aggro;
+    if (assist > 0) {
+      this.agroLayer.add(new Konva.Circle({
+        x: pt.x,
+        y: pt.y,
+        radius: assist,
+        stroke: 'rgba(200, 180, 40, 0.95)',
+        strokeWidth: 2,
+        fill: 'rgba(220, 200, 60, 0.08)',
+        listening: false
+      }));
+    }
+    if (aggro > 0) {
+      this.agroLayer.add(new Konva.Circle({
+        x: pt.x,
+        y: pt.y,
+        radius: aggro,
+        stroke: 'rgba(200, 50, 50, 0.95)',
+        strokeWidth: 2,
+        fill: 'rgba(220, 60, 60, 0.10)',
+        listening: false
+      }));
+    }
+    this.agroLayer.visible(true);
+    this.agroLayer.moveToTop();
+    if (this.nearbyLayer) this.nearbyLayer.moveToTop();
+    if (this.spawnLayer) this.spawnLayer.moveToTop();
+  };
+
+  AllacloneMap.prototype._drawNearby = function () {
+    if (!this.nearbyLayer) return;
+    this._nearbyHoverTip = null;
+    this.nearbyLayer.destroyChildren();
+    this.nearbyRings = [];
+    this.nearbyLabelNodes = [];
+    var self = this;
+    var sel = this.selectedPt;
+    for (var i = 0; i < this.nearbyFiltered.length; i++) {
+      var pt = this.nearbyFiltered[i];
+      var selected = (sel && pt.npc_id && sel.npc_id === pt.npc_id)
+        || (i === this.nearbySelected);
+      var linked = !selected && sel && isAssistLinked(sel, pt);
+      var fill = selected ? '#7ec8e3' : (linked ? '#f0c060' : '#a8d8e8');
+      var stroke = selected ? '#005f8a' : (linked ? '#a06000' : '#2a7a9b');
+      var ring = new Konva.Ring({
+        x: pt.x,
+        y: pt.y,
+        innerRadius: 6,
+        outerRadius: 14,
+        fill: fill,
+        stroke: stroke,
+        strokeWidth: selected ? 4 : (linked ? 3 : 2)
+      });
+      ring.setAttr('nearbyIndex', i);
+      ring.on('click tap', function (evt) {
+        var nav = !!(evt && evt.evt && (evt.evt.ctrlKey || evt.evt.metaKey));
+        self._selectNearby(this.getAttr('nearbyIndex'), nav);
+      });
+      ring.on('mouseenter', function () {
+        self.container.style.cursor = 'pointer';
+        var idx = this.getAttr('nearbyIndex');
+        self._showNearbyHoverTip(self.nearbyFiltered[idx]);
+      });
+      ring.on('mouseleave', function () {
+        self.container.style.cursor = 'grab';
+        self._clearNearbyHoverTip();
+        if (self.stage) self.stage.batchDraw();
+      });
+      this.nearbyLayer.add(ring);
+      this.nearbyRings.push(ring);
+    }
+    this.nearbyLayer.visible(true);
+    this.nearbyLayer.moveToTop();
+    if (this.agroLayer && this.agroLayer.visible()) this.agroLayer.moveToTop();
+    if (this.spawnLayer) this.spawnLayer.moveToTop();
+    this._syncSpawnScreenScale(1);
+  };
+
+  AllacloneMap.prototype._syncNearbyList = function () {
+    var root = this._controlsRoot();
+    if (!root) return;
+    var countEl = root.querySelector('[data-map-control="nearby-range-count"]');
+    var n = this.nearbyFiltered.length;
+    if (countEl) {
+      countEl.textContent = this.nearbyEnabled ? ('· ' + n) : '';
+    }
+  };
+
+  AllacloneMap.prototype._selectNearby = function (index, navigate) {
+    if (index < 0 || index >= this.nearbyFiltered.length) return;
+    var pt = this.nearbyFiltered[index];
+    if (navigate && pt.url) {
+      this._openSpawnUrl(pt);
+      return;
+    }
+    this._setSelectedPoint(pt);
+    this._focusZFromPoint(pt);
   };
 
   AllacloneMap.prototype._rebuildFloorControls = function () {
@@ -741,11 +1475,18 @@
       // Map file layers sit above the grid and below paths/spawns.
       self.gridLayer.moveToBottom();
       self.pathLayer.moveToTop();
+      if (self.nearbyLayer) self.nearbyLayer.moveToTop();
+      if (self.agroLayer) self.agroLayer.moveToTop();
       self.spawnLayer.moveToTop();
       self._drawGrid();
       self._drawPaths();
       self._drawRoamBoxes();
+      if (self.pathLayer) {
+        self.pathLayer.visible(self.pathsVisible);
+      }
       self._drawSpawns();
+      self._refreshNearby();
+      self._drawAgroCircles();
       self._initFloorFocus();
       self._applyZFade();
       self._fitView();
@@ -861,7 +1602,7 @@
   AllacloneMap.prototype._lineFadeOpacity = function (z0, z1, levelId, midX, midY) {
     var focusZ = this.focusZ;
     var faded = this._zFadedAlpha();
-    // Discrete Brewall floor (Zeal set_level mode).
+    // Discrete Brewall floor selection (one level fully opaque, others faded).
     if (this.focusLevelId != null) {
       if (levelId === INVALID_LEVEL_ID) {
         return this._unleveledFadeOpacity(z0, z1, midX, midY);
@@ -910,7 +1651,6 @@
     for (var r = 0; r < this.spawnRings.length; r++) {
       var ring = this.spawnRings[r];
       var pt = this.spawnPoints[r];
-      var focused = (r === this.focusSpawnIndex);
       var onLevel = true;
       if (enabled && hasFiniteZ(pt.z)) {
         if (floor && this.focusLevelId != null) {
@@ -920,22 +1660,38 @@
         }
       }
       ring.opacity(enabled && !onLevel ? SPAWN_OFFLEVEL_OPACITY : 1);
-      ring.strokeWidth(focused ? 5 : 3);
-      ring.stroke(focused ? '#c00000' : 'red');
+      var style = this._spawnRingStyle(pt, r);
+      ring.stroke(style.stroke);
+      ring.fill(style.fill);
+      ring.strokeWidth(style.strokeWidth);
     }
-    for (var t = 0; t < this.spawnLabelNodes.length; t++) {
-      var lab = this.spawnLabelNodes[t];
-      var idx = lab.getAttr('spawnIndex');
-      var spt = this.spawnPoints[idx];
-      var labOn = true;
-      if (enabled && spt && hasFiniteZ(spt.z)) {
+
+    for (var nr = 0; nr < this.nearbyRings.length; nr++) {
+      var nring = this.nearbyRings[nr];
+      var npt = this.nearbyFiltered[nr];
+      var nOn = true;
+      if (enabled && npt && hasFiniteZ(npt.z)) {
         if (floor && this.focusLevelId != null) {
-          labOn = this._spawnOnSelectedFloor(spt, floor);
-        } else {
-          labOn = Math.abs(spt.z - focusZ) <= Z_HEIGHT_SCALE;
+          nOn = this._spawnOnSelectedFloor(npt, floor);
+        } else if (hasFiniteZ(focusZ)) {
+          nOn = Math.abs(npt.z - focusZ) <= Z_HEIGHT_SCALE;
         }
       }
-      lab.opacity(enabled && !labOn ? SPAWN_OFFLEVEL_OPACITY : 1);
+      nring.opacity(enabled && !nOn ? SPAWN_OFFLEVEL_OPACITY : 1);
+    }
+    for (var nt = 0; nt < this.nearbyLabelNodes.length; nt++) {
+      var nlab = this.nearbyLabelNodes[nt];
+      var nidx = nlab.getAttr('nearbyIndex');
+      var nlpt = this.nearbyFiltered[nidx];
+      var nlOn = true;
+      if (enabled && nlpt && hasFiniteZ(nlpt.z)) {
+        if (floor && this.focusLevelId != null) {
+          nlOn = this._spawnOnSelectedFloor(nlpt, floor);
+        } else if (hasFiniteZ(focusZ)) {
+          nlOn = Math.abs(nlpt.z - focusZ) <= Z_HEIGHT_SCALE;
+        }
+      }
+      nlab.opacity(enabled && !nlOn ? SPAWN_OFFLEVEL_OPACITY : 1);
     }
 
     this.stage.batchDraw();
@@ -983,6 +1739,7 @@
   AllacloneMap.prototype._drawRoamBoxes = function () {
     for (var i = 0; i < this.roamBoxes.length; i++) {
       var box = this.roamBoxes[i];
+      if (box && box.kind === 'spawn_box') continue;
       // DB min/max are loc axes; convert corners to canvas
       var x0 = -Number(box.max_x);
       var y0 = -Number(box.max_y);
@@ -1000,52 +1757,174 @@
     }
   };
 
+  AllacloneMap.prototype._drawSpawnBoxes = function () {
+    if (!this.spawnLayer || !this.roamBoxes || !this.roamBoxes.length) return;
+    var groups = {};
+    var order = [];
+    for (var i = 0; i < this.roamBoxes.length; i++) {
+      var box = this.roamBoxes[i];
+      if (!box || box.kind !== 'spawn_box') continue;
+      var x0 = -Number(box.max_x);
+      var y0 = -Number(box.max_y);
+      var x1 = -Number(box.min_x);
+      var y1 = -Number(box.min_y);
+      var rx = Math.min(x0, x1);
+      var ry = Math.min(y0, y1);
+      var rw = Math.abs(x1 - x0);
+      var rh = Math.abs(y1 - y0);
+      var key = rx + '|' + ry + '|' + rw + '|' + rh;
+      if (!groups[key]) {
+        groups[key] = { x: rx, y: ry, w: rw, h: rh, labels: [] };
+        order.push(key);
+      }
+      if (box.label && groups[key].labels.indexOf(box.label) < 0) {
+        groups[key].labels.push(box.label);
+      }
+    }
+    for (var j = 0; j < order.length; j++) {
+      var g = groups[order[j]];
+      this.spawnLayer.add(new Konva.Rect({
+        x: g.x,
+        y: g.y,
+        width: Math.max(g.w, 8),
+        height: Math.max(g.h, 8),
+        stroke: '#d97706',
+        fill: 'rgba(217, 119, 6, 0.14)',
+        strokeWidth: 2,
+        strokeScaleEnabled: false,
+        dash: [8, 5],
+        listening: false
+      }));
+      var text = 'Spawn area';
+      if (g.labels.length > 0) {
+        var shown = g.labels.slice(0, 2).join(', ');
+        if (g.labels.length > 2) shown += ' (+' + (g.labels.length - 2) + ')';
+        text = 'Spawn area: ' + shown;
+      }
+      var lbl = new Konva.Text({
+        x: g.x + 6,
+        y: g.y + 6,
+        text: text,
+        fontSize: 12,
+        fontStyle: 'bold',
+        fill: '#92400e',
+        listening: false
+      });
+      lbl.setAttr('spawnBoxAnchor', { x: g.x, y: g.y });
+      this.spawnLayer.add(lbl);
+      this.spawnLabelNodes.push(lbl);
+    }
+  };
+
+  AllacloneMap.prototype._clearSpawnHoverTip = function () {
+    if (this._spawnHoverTip) {
+      this._spawnHoverTip.destroy();
+      this._spawnHoverTip = null;
+    }
+  };
+
+  AllacloneMap.prototype._showSpawnHoverTip = function (pt) {
+    if (!this.spawnLayer || !pt) return;
+    this._clearSpawnHoverTip();
+    var name = pt.label || (pt.npc_id ? ('NPC ' + pt.npc_id) : 'Spawn');
+    var tip = new Konva.Text({
+      x: pt.x + 18,
+      y: pt.y - 22,
+      text: pt.note ? (name + '\n' + pt.note) : name,
+      width: pt.note ? 280 : undefined,
+      fontSize: 13,
+      fontStyle: 'bold',
+      fill: '#6b0000',
+      listening: false
+    });
+    var inv = 1;
+    if (this.stage) {
+      var s = this.stage.scaleX();
+      if (s && isFinite(s) && s > 0) inv = 1 / s;
+    }
+    tip.scale({ x: inv, y: inv });
+    this.spawnLayer.add(tip);
+    tip.moveToTop();
+    this._spawnHoverTip = tip;
+    if (this.stage) this.stage.batchDraw();
+  };
+
+  AllacloneMap.prototype._spawnRingStyle = function (pt, index) {
+    var sel = this.selectedPt;
+    var selected = !!(sel && pt === sel);
+    if (!selected && sel && pt && sel.npc_id && pt.npc_id === sel.npc_id
+        && xyDist(pt, sel) < 0.5) {
+      selected = true;
+    }
+    var linked = !selected && sel && isAssistLinked(sel, pt);
+    var isCos = pt.kind === 'cosspawn';
+    var isWave = pt.kind === 'wave';
+    if (isWave && !selected) {
+      // Wave points: violet rings so they read differently from fixed (yellow) and quest-spawned (orange) NPCs.
+      return { fill: '#d8c8ff', stroke: '#6d28d9', strokeWidth: linked ? 5 : 3, linked: !!linked, selected: false };
+    }
+    if (selected) {
+      return { fill: '#ffe08a', stroke: '#c00000', strokeWidth: 5, linked: false, selected: true };
+    }
+    if (linked) {
+      return { fill: '#f0c060', stroke: '#a06000', strokeWidth: 4, linked: true, selected: false };
+    }
+    return {
+      fill: isCos ? '#ffd080' : 'yellow',
+      stroke: isCos ? '#c06000' : 'red',
+      strokeWidth: 3,
+      linked: false,
+      selected: false
+    };
+  };
+
   AllacloneMap.prototype._drawSpawns = function () {
     this.spawnLayer.destroyChildren();
     this.spawnRings = [];
     this.spawnLabelNodes = [];
+    this._spawnHoverTip = null;
     var self = this;
+    var wasAnim = this.spawnAnim && this.spawnAnim.isRunning && this.spawnAnim.isRunning();
+    if (this.spawnAnim) {
+      this.spawnAnim.stop();
+      this.spawnAnim = null;
+    }
+    this._drawSpawnBoxes();
     for (var i = 0; i < this.spawnPoints.length; i++) {
       var pt = this.spawnPoints[i];
+      var style = this._spawnRingStyle(pt, i);
       var ring = new Konva.Ring({
         x: pt.x,
         y: pt.y,
         innerRadius: 8,
         outerRadius: 18,
-        fill: 'yellow',
-        stroke: 'red',
-        strokeWidth: 3
+        fill: style.fill,
+        stroke: style.stroke,
+        strokeWidth: style.strokeWidth
       });
       ring.setAttr('spawnIndex', i);
-      ring.on('click tap', function () {
-        self._setFocusFromSpawn(this.getAttr('spawnIndex'));
+      ring.on('click tap', function (evt) {
+        self._onPrimarySpawnClick(this.getAttr('spawnIndex'), evt && evt.evt);
       });
       ring.on('mouseenter', function () {
         self.container.style.cursor = 'pointer';
+        var idx = this.getAttr('spawnIndex');
+        self._showSpawnHoverTip(self.spawnPoints[idx]);
       });
       ring.on('mouseleave', function () {
         self.container.style.cursor = 'grab';
+        self._clearSpawnHoverTip();
+        if (self.stage) self.stage.batchDraw();
       });
       this.spawnLayer.add(ring);
       this.spawnRings.push(ring);
-      if (pt.label) {
-        var label = new Konva.Text({
-          x: pt.x + 20,
-          y: pt.y - 8,
-          text: pt.label,
-          fontSize: 14,
-          fill: '#b00000'
-        });
-        label.setAttr('spawnIndex', i);
-        this.spawnLayer.add(label);
-        this.spawnLabelNodes.push(label);
-      }
     }
     this._syncSpawnScreenScale(1);
     this.spawnAnim = new Konva.Animation(function (frame) {
       var pulse = Math.sin((frame.time * 2 * Math.PI) / 4000) * 0.35 + 1;
       self._syncSpawnScreenScale(pulse);
     }, this.spawnLayer);
+    if (wasAnim) this.spawnAnim.start();
   };
 
   AllacloneMap.prototype._setSpawnAnim = function (on) {
@@ -1061,15 +1940,26 @@
 
   AllacloneMap.prototype._fitView = function () {
     var target = emptyBounds();
-    if (this.fit === 'spawns' && this.spawnPoints.length > 0) {
+    if (this.fit === 'spawns') {
       for (var i = 0; i < this.spawnPoints.length; i++) {
         addToBounds(target, this.spawnPoints[i].x, this.spawnPoints[i].y);
       }
-      var cx = (target.minX + target.maxX) / 2;
-      var cy = (target.minY + target.maxY) / 2;
-      var half = MIN_SPAWN_FRAME / 2;
-      addToBounds(target, cx - half, cy - half);
-      addToBounds(target, cx + half, cy + half);
+      for (var b = 0; b < this.roamBoxes.length; b++) {
+        var box = this.roamBoxes[b];
+        if (box && box.kind === 'spawn_box') {
+          addToBounds(target, -Number(box.max_x), -Number(box.max_y));
+          addToBounds(target, -Number(box.min_x), -Number(box.min_y));
+        }
+      }
+      if (boundsValid(target)) {
+        var cx = (target.minX + target.maxX) / 2;
+        var cy = (target.minY + target.maxY) / 2;
+        var half = MIN_SPAWN_FRAME / 2;
+        addToBounds(target, cx - half, cy - half);
+        addToBounds(target, cx + half, cy + half);
+      } else if (boundsValid(this.bounds)) {
+        target = this.bounds;
+      }
     } else if (boundsValid(this.bounds)) {
       target = this.bounds;
     }
@@ -1115,8 +2005,28 @@
     }
     if (!configs.length) return;
     global.AllacloneMapInstances = [];
+    // Pages can hold many encounter maps; each one fetches several map files, so build a map
+    // only when it is near the viewport.
+    var lazy = typeof global.IntersectionObserver === 'function' && configs.length > 1;
+    var observer = lazy ? new global.IntersectionObserver(function (entries) {
+      for (var e = 0; e < entries.length; e++) {
+        if (!entries[e].isIntersecting) continue;
+        var idx = Number(entries[e].target.getAttribute('data-map-lazy-index'));
+        observer.unobserve(entries[e].target);
+        if (!global.AllacloneMapInstances[idx]) {
+          global.AllacloneMapInstances[idx] = new AllacloneMap(configs[idx]);
+          if (idx === 0) global.AllacloneMapInstance = global.AllacloneMapInstances[0];
+        }
+      }
+    }, { rootMargin: '400px 0px' }) : null;
     for (var i = 0; i < configs.length; i++) {
-      global.AllacloneMapInstances.push(new AllacloneMap(configs[i]));
+      var host = lazy ? document.getElementById(configs[i].containerId) : null;
+      if (host) {
+        host.setAttribute('data-map-lazy-index', String(i));
+        observer.observe(host);
+      } else {
+        global.AllacloneMapInstances[i] = new AllacloneMap(configs[i]);
+      }
     }
     global.AllacloneMapInstance = global.AllacloneMapInstances[0];
   }

@@ -2,12 +2,12 @@
 # Ensures quest schema, loads staging tables, validates, RENAME-swaps into live.
 #
 # Uses a local php.exe when one is on PATH. Otherwise pass -Container to run the importer
-# inside a running PHP container that mounts this allaclone checkout at /var/www/html.
+# inside a running PHP container (compose service "allaclone"; checkout mounted read-only at /source).
 #
 # Usage:
 #   .\import_lua_quests.ps1 -QuestRoot 'D:\eqemu\quests' -DbHost localhost -DbUser root -DbPass root -DbName peq
 #   .\import_lua_quests.ps1 -QuestRoot 'D:\eqemu\quests' -Zones qeynos,freporte -DryRun
-#   .\import_lua_quests.ps1 -QuestRoot 'D:\eqemu\quests' -Container allaclone-local -DbHost host.docker.internal -DbPass ''
+#   .\import_lua_quests.ps1 -QuestRoot 'D:\eqemu\quests' -Container allaclone-allaclone-1 -DbHost host.docker.internal -DbPass ''
 
 param(
     [Parameter(Mandatory = $true)][string]$QuestRoot,
@@ -57,5 +57,5 @@ foreach ($d in $dirs) {
     docker cp $d.FullName "${Container}:$stage/$($d.Name)" | Out-Null
 }
 
-docker exec $Container php /var/www/html/quests/import_lua_quests.php "--quests=$stage" @dbArgs @extra
+docker exec $Container php /source/quests/import_lua_quests.php "--quests=$stage" @dbArgs @extra
 exit $LASTEXITCODE
