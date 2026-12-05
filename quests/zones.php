@@ -173,8 +173,8 @@ if ($aZone != '' && $searchName == '' && !$hasItemSearch && quest_encounter_tabl
 	if (count($encounterIds) > 0) {
 		$idList = implode(',', array_map('intval', $encounterIds));
 		$mres = mysqli_query($db, "SELECT m.encounter_id, m.npc_id, m.role, qn.npc_name,
-			(SELECT COUNT(*) FROM $tbquesttrade t WHERE t.npc_id=m.npc_id AND t.zone_short='$zoneEsc') AS trade_count,
-			(SELECT COUNT(*) FROM $tbquestsaybranch s WHERE s.npc_id=m.npc_id AND s.zone_short='$zoneEsc') AS say_count
+			(SELECT COUNT(*) FROM $tbquesttrade t WHERE t.quest_npc_id=qn.id) AS trade_count,
+			(SELECT COUNT(*) FROM $tbquestsaybranch s WHERE s.quest_npc_id=qn.id) AS say_count
 			FROM $tbquestencountermember m
 			LEFT JOIN $tbquestnpc qn ON qn.npc_id=m.npc_id AND qn.zone_short='$zoneEsc'
 			WHERE m.encounter_id IN ($idList)
